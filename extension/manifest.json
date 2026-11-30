@@ -1,0 +1,20 @@
+{
+  "manifest_version": 3,
+  "name": "H-CRAB Chat",
+  "version": "0.1.0",
+  "description": "Multi-turn chat grounded in Neural H-CRAB memory via the H-CRAB backend (POST /api/chat).",
+  "permissions": ["storage"],
+  "host_permissions": [
+    "http://localhost:3000/*",
+    "http://127.0.0.1:3000/*",
+    "https://your-deployed-origin.example/*"
+  ],
+  "background": {
+    "service_worker": "background.js",
+    "type": "module"
+  },
+  "action": {
+    "default_popup": "popup.html",
+    "default_title": "H-CRAB Chat"
+  }
+}
