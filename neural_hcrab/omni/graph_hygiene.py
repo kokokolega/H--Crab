@@ -312,7 +312,10 @@ class AdmissionGate:
         # bleed" is specifically the subject's content leaking into the predicate.)
         pred_toks = self._tokens(predicate_surface)
         obj_clean = self.clean_surface(object_surface or "", df_lookup, doc_count) if object_surface else ""
-        if not pred_toks and not obj_clean:
+        if not pred_toks:
+            # No relation at all, with or without an object: ``Wow | '' | Caroline`` is
+            # an interjection, not a fact. (It also minted an empty-surface predicate
+            # that rendered as a raw ``pred_<hash>`` id in the packet.)
             return HygieneDecision(False, "no_relation", cleaned=subj_clean, flags=flags)
         subj_toks = self._tokens(subj_clean)
         if pred_toks and subj_toks and pred_toks == subj_toks:

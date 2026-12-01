@@ -1032,6 +1032,17 @@ class BitemporalHypergraph:
             })
         return out
 
+    def all_episodes(self, as_of_tx: Optional[float] = None, limit: int = 100000) -> List[Dict[str, Any]]:
+        """Every episode (oldest first) with the fields the compiler's relevance lane needs."""
+        cols = "turn_id, tx, valid_time, speaker, act, text"
+        if as_of_tx is not None:
+            rows = self.conn.execute(
+                f"SELECT {cols} FROM episodes WHERE tx <= ? ORDER BY tx ASC, rowid ASC LIMIT ?", (as_of_tx, limit))
+        else:
+            rows = self.conn.execute(f"SELECT {cols} FROM episodes ORDER BY tx ASC, rowid ASC LIMIT ?", (limit,))
+        return [{"turn_id": r["turn_id"], "tx": r["tx"], "valid_time": r["valid_time"],
+                 "speaker": r["speaker"], "act": r["act"], "text": r["text"]} for r in rows]
+
     # -- maintenance -------------------------------------------------------- #
     def checkpoint(self) -> None:
         try:

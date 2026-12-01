@@ -145,6 +145,11 @@ class Settings:
     context_zone_a_ratio: float = 0.30
     context_zone_b_ratio: float = 0.45
     context_zone_c_ratio: float = 0.25
+    # Slice of the budget reserved for query-relevant raw turns (BM25 over the episode
+    # log). Reserved *before* the zone split so lossy fact extraction on casual
+    # dialogue can never crowd out the verbatim turn that holds the answer; any part
+    # not used is returned to zones A/B/C.
+    context_episode_ratio: float = 0.60
     context_min_items_per_zone: int = 1
     # Minimum content-token overlap (Jaccard) between a query and a proposition
     # for the proposition to enter ZONE A. Keeps focused queries free of

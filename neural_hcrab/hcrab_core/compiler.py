@@ -17,7 +17,10 @@ budget enforced with a language-agnostic :func:`estimate_token_count`.
 
 from __future__ import annotations
 
+import math
+import re
 import time
+from collections import Counter
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from typing import Any, Dict, List, Optional, Sequence, Tuple
@@ -53,6 +56,17 @@ class _Item:
     payload: Dict[str, Any] = field(default_factory=dict)
 
 
+def _fmt_day(ts: Optional[float]) -> str:
+    """Natural-language date ("8 May 2023"); portable (no ``%-d``, which Windows lacks)."""
+    if ts is None:
+        return "undated"
+    try:
+        dt = datetime.fromtimestamp(float(ts), tz=timezone.utc)
+        return f"{dt.day} {dt.strftime('%B %Y')}"
+    except (OverflowError, OSError, ValueError):
+        return f"{float(ts):.0f}"
+
+
 def _fmt_time(ts: Optional[float]) -> str:
     if ts is None:
         return "open"
@@ -70,6 +84,78 @@ class ContextCompiler:
         self.settings = settings
         self.store = store
         self.backend = backend
+        # BM25 index over episodes, rebuilt only when the episode log changes.
+        self._ep_sig: Optional[tuple] = None
+        self._ep_index: Dict[str, Any] = {}
+
+    # ---------------------------------------------------------------- #
+    # episodic relevance lane (query-aware raw-turn retrieval)
+    # ---------------------------------------------------------------- #
+    _EP_WORD = re.compile(r"[^\W_]+", re.UNICODE)
+
+    def _relevant_episodes(self, query: str, as_of_tx: Optional[float], k: int,
+                           recent_k: int) -> List[Dict[str, Any]]:
+        """Top-``k`` episodes by BM25 against ``query`` plus the ``recent_k`` newest.
+
+        Facts extracted into the graph are lossy on casual dialogue; the raw turn
+        is the ground truth a reader can still answer from, so the episodic zone
+        must be *query-aware*, not merely recent. Language-agnostic (Unicode word
+        tokens, corpus-local IDF), no word lists. Each returned dict carries
+        ``score`` in ``[0, 1]`` (max-normalised BM25, 0 for recency-only picks).
+        """
+        eps = self.store.all_episodes(as_of_tx)
+        if not eps:
+            return []
+        sig = (len(eps), eps[-1]["turn_id"], as_of_tx)
+        if sig != self._ep_sig:
+            docs = [Counter(self._EP_WORD.findall(f"{e['speaker'] or ''} {e['text'] or ''}".lower())) for e in eps]
+            lens = [sum(d.values()) for d in docs]
+            df: Counter = Counter()
+            for d in docs:
+                df.update(d.keys())
+            self._ep_index = {"docs": docs, "lens": lens, "df": df,
+                              "avg": (sum(lens) / len(lens)) if lens else 1.0}
+            self._ep_sig = sig
+        ix = self._ep_index
+        n, avg = len(eps), max(float(ix["avg"]), 1e-9)
+        q = set(self._EP_WORD.findall((query or "").lower()))
+        k1, b = 1.5, 0.75
+        scored: List[Tuple[float, int]] = []
+        for i, d in enumerate(ix["docs"]):
+            sc = 0.0
+            for w in q:
+                f = d.get(w, 0)
+                if not f:
+                    continue
+                dfw = ix["df"][w]
+                sc += math.log(1.0 + (n - dfw + 0.5) / (dfw + 0.5)) * f * (k1 + 1) / (
+                    f + k1 * (1 - b + b * ix["lens"][i] / avg))
+            if sc > 0:
+                scored.append((sc, i))
+        scored.sort(key=lambda x: (-x[0], -x[1]))
+        top = scored[: max(0, k)]
+        best = top[0][0] if top else 1.0
+        chosen: Dict[int, float] = {i: sc / best for sc, i in top}
+        for i in range(max(0, n - recent_k), n):
+            chosen.setdefault(i, 0.0)
+        out = []
+        for i in sorted(chosen):
+            e = dict(eps[i])
+            e["score"] = chosen[i]
+            out.append(e)
+        return out
+
+    def _episode_line(self, ep: Dict[str, Any]) -> str:
+        text = (ep["text"] or "").replace("\n", " ").strip()
+        if len(text) > 400:
+            text = text[:397] + "..."
+        # Show the event's own (valid) time, not the ingest wall-clock: an imported or
+        # backfilled conversation must read as when it happened. The opaque turn id and
+        # the act label are provenance, not content: they cost ~20 tokens a line and
+        # live in ``ContextPacket.provenance`` instead.
+        when = ep["valid_time"] if ep.get("valid_time") is not None else ep["tx"]
+        who = f" {ep['speaker']}" if ep.get("speaker") else ""
+        return f"- turn ({_fmt_day(when)}){who}: \"{text}\""
 
     # ---------------------------------------------------------------- #
     def compile(
@@ -88,6 +174,11 @@ class ContextCompiler:
         props = self.store.props_as_of(as_of_valid, as_of_tx)
         surfaces = self._load_surfaces(props)
         pred_surfaces = self._load_predicates()
+        # Propositions stored before the gate rejected relation-less triples carry an
+        # empty-surface predicate; never render them (they print as raw ``pred_<hash>``).
+        empty_pids = {pid for pid, rec in self.store._predicates.items() if not rec["surface"]}
+        if empty_pids:
+            props = [p for p in props if p.predicate_id not in empty_pids]
         # Hydrate all hyperedges once and pre-fetch every referenced proposition
         # embedding in a single batched query (avoids per-edge / per-prop N+1).
         edges = self.store.all_edges()
@@ -95,6 +186,24 @@ class ContextCompiler:
 
         q_entity_ids = self._match_query_entities(query, q_emb)
         provenance: List[str] = []
+
+        # ---------------- reserved lane: query-relevant raw turns --------- #
+        ep_items: List[_Item] = []
+        ep_used = 0
+        ep_budget = int(budget * float(getattr(s, "context_episode_ratio", 0.0))) if query.strip() else 0
+        if ep_budget > 0:
+            hits = [e for e in self._relevant_episodes(query, as_of_tx, k=24, recent_k=0) if e["score"] > 0]
+            hits.sort(key=lambda e: -e["score"])
+            for ep in hits:
+                line = self._episode_line(ep)
+                cost = estimate_token_count(line)
+                if ep_used + cost > ep_budget:
+                    continue
+                ep_items.append(_Item(f"turn:{ep['turn_id']}", "C", line, cost, [], 0.0, "episode", ep))
+                ep_used += cost
+            ep_items.sort(key=lambda it: float(it.payload["tx"]))  # chronological for the reader
+        budget_full = budget
+        budget = budget - ep_used  # zones A/B/C share what the lane did not use
 
         # ---------------- Zone A: identity & current state ---------------- #
         q_tokens = self._content_tokens(query)
@@ -182,24 +291,31 @@ class ContextCompiler:
             zone_c.append(_Item(f"con:{con['constraint_id']}", "C", line, estimate_token_count(line),
                                 [], 0.8, "constraint", con))
         for c in self.store.open_conflicts()[:6]:
+            o1, o2 = (c["o1"] or c["l1"]), (c["o2"] or c["l2"])
+            if not o1 and not o2:
+                continue  # "? vs ?" carries no information; never spend budget on it
             subj = surfaces.get(c["s1"], c["s1"])
-            line = (f"- dispute: {subj} | {c['pr1']} | "
-                    f"{c['o1'] or c['l1'] or '?'} vs {c['o2'] or c['l2'] or '?'}")
+            line = (f"- dispute: {subj} | {c['pr1']} | {o1 or '?'} vs {o2 or '?'}")
+            # Only disputes that touch the query: a stale, unrelated dispute is noise.
+            if (c["s1"] not in q_entity_ids
+                    and self._lexical_relevance(q_tokens, self._content_tokens(line)) <= 0):
+                continue
             zone_c.append(_Item(f"cfl:{c['conflict_id']}", "C", line, estimate_token_count(line),
                                 [], 0.7, "dispute", c))
-        for ep in self.store.recent_episodes(limit=8, as_of_tx=as_of_tx):
-            text = (ep["text"] or "").replace("\n", " ").strip()
-            if len(text) > 220:
-                text = text[:217] + "..."
-            line = f"- turn {ep['turn_id']} ({_fmt_time(ep['tx'])}, {ep['act']}): \"{text}\""
+        have = {it.key for it in ep_items}
+        for ep in self.store.recent_episodes(limit=2, as_of_tx=as_of_tx):  # continuity
+            if f"turn:{ep['turn_id']}" in have:
+                continue
+            line = self._episode_line(ep)
             recency = 1.0 / (1.0 + max(0.0, (time.time() - float(ep["tx"]))) / 3600.0)
             zone_c.append(_Item(f"turn:{ep['turn_id']}", "C", line, estimate_token_count(line),
-                                self.backend.encode_one(text) if text else [], 0.25 + 0.3 * recency,
-                                "episode", ep))
+                                self.backend.encode_one(ep["text"] or "") if ep["text"] else [],
+                                0.25 + 0.3 * recency, "episode", ep))
 
         c_keep, _ = self._submodular_select(zone_c, aspects, aspect_w, zone_c_budget, seen_keys)
-        zone_c_items = c_keep
-        used += sum(it.cost for it in zone_c_items)
+        zone_c_items = ep_items + c_keep
+        used += sum(it.cost for it in c_keep) + ep_used
+        budget = budget_full
 
         # ---------------- render ------------------------------------------ #
         a_lines = [it.text for it in zone_a]
