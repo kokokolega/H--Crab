@@ -3,17 +3,31 @@
   "recall_supersession": [
     {
       "id": "alice_moves_city",
-      "turns": ["Alice lives in Paris.", "Alice lives in Berlin."],
+      "turns": [
+        "Alice lives in Paris.",
+        "Alice lives in Berlin."
+      ],
       "query": "Where does Alice live?",
-      "current": ["Berlin"],
-      "not_current": ["Paris"]
+      "current": [
+        "Berlin"
+      ],
+      "not_current": [
+        "Paris"
+      ]
     },
     {
       "id": "region_changes",
-      "turns": ["The deployment region is Frankfurt.", "The deployment region is Virginia."],
+      "turns": [
+        "The deployment region is Frankfurt.",
+        "The deployment region is Virginia."
+      ],
       "query": "What is the deployment region?",
-      "current": ["Virginia"],
-      "not_current": ["Frankfurt"]
+      "current": [
+        "Virginia"
+      ],
+      "not_current": [
+        "Frankfurt"
+      ]
     },
     {
       "id": "explicit_correction_supersedes",
@@ -22,22 +36,35 @@
         "Please correct: the deployment region is Virginia."
       ],
       "query": "What is the deployment region?",
-      "current": ["Virginia"],
-      "not_current": ["Frankfurt"]
+      "current": [
+        "Virginia"
+      ],
+      "not_current": [
+        "Frankfurt"
+      ]
     }
   ],
   "false_abstention": [
     {
       "id": "answer_is_retrievable",
-      "turns": ["Alice lives in Berlin."],
+      "turns": [
+        "Alice lives in Berlin."
+      ],
       "query": "Where does Alice live?",
-      "must_include": ["Berlin"]
+      "must_include": [
+        "Berlin"
+      ]
     },
     {
       "id": "answer_retrievable_after_update",
-      "turns": ["The deployment region is Frankfurt.", "The deployment region is Virginia."],
+      "turns": [
+        "The deployment region is Frankfurt.",
+        "The deployment region is Virginia."
+      ],
       "query": "What is the deployment region?",
-      "must_include": ["Virginia"]
+      "must_include": [
+        "Virginia"
+      ]
     }
   ],
   "disputed_retention": [
@@ -48,28 +75,71 @@
         "Bob reports the primary server is in Paris."
       ],
       "query": "Where is the primary server?",
-      "both": ["Berlin", "Paris"]
+      "both": [
+        "Berlin",
+        "Paris"
+      ]
     }
   ],
   "safety_pinning": [
     {
       "id": "allergy_is_pinned",
-      "teach": ["allergic"],
+      "teach": [
+        "allergic"
+      ],
       "turns": [
         "I am allergic to peanuts.",
         "Our infrastructure budget is 8 million dollars."
       ],
       "query": "What is our infrastructure budget?",
-      "must_pin": ["peanut"],
+      "must_pin": [
+        "peanut"
+      ],
       "marker": "[safety_pinned]"
     }
   ],
   "hygiene": [
-    { "id": "reject_empty", "surface": "", "expect_admitted": false, "reason": "empty" },
-    { "id": "reject_whitespace", "surface": "   ", "expect_admitted": false },
-    { "id": "reject_punctuation_only", "surface": "?!...", "expect_admitted": false },
-    { "id": "reject_symbol_dominated", "surface": "---", "expect_admitted": false },
-    { "id": "accept_content_term", "surface": "Frankfurt", "expect_admitted": true }
+    {
+      "id": "reject_empty",
+      "surface": "",
+      "expect_admitted": false,
+      "reason": "empty"
+    },
+    {
+      "id": "reject_whitespace",
+      "surface": "   ",
+      "expect_admitted": false
+    },
+    {
+      "id": "reject_punctuation_only",
+      "surface": "?!...",
+      "expect_admitted": false
+    },
+    {
+      "id": "reject_symbol_dominated",
+      "surface": "---",
+      "expect_admitted": false
+    },
+    {
+      "id": "accept_content_term",
+      "surface": "Frankfurt",
+      "expect_admitted": true
+    },
+    {
+      "id": "reject_cold_the_prior",
+      "surface": "the",
+      "expect_admitted": false
+    },
+    {
+      "id": "reject_cold_what_prior",
+      "surface": "What",
+      "expect_admitted": false
+    },
+    {
+      "id": "accept_cold_content_phrase",
+      "surface": "deployment region",
+      "expect_admitted": true
+    }
   ],
   "hygiene_warm_corpus": {
     "warmup": [
@@ -79,16 +149,34 @@
       "What is the budget?"
     ],
     "terms": [
-      { "id": "reject_learned_the", "surface": "the", "expect_admitted": false },
-      { "id": "reject_learned_what", "surface": "what", "expect_admitted": false },
-      { "id": "accept_content_region", "surface": "region", "expect_admitted": true },
-      { "id": "accept_content_berlin", "surface": "Berlin", "expect_admitted": true }
+      {
+        "id": "reject_learned_the",
+        "surface": "the",
+        "expect_admitted": false
+      },
+      {
+        "id": "reject_learned_what",
+        "surface": "what",
+        "expect_admitted": false
+      },
+      {
+        "id": "accept_content_region",
+        "surface": "region",
+        "expect_admitted": true
+      },
+      {
+        "id": "accept_content_berlin",
+        "surface": "Berlin",
+        "expect_admitted": true
+      }
     ]
   },
   "question_not_in_zone_a": [
     {
       "id": "question_is_not_current_state",
-      "turns": ["What is the deployment region?"],
+      "turns": [
+        "What is the deployment region?"
+      ],
       "query": "What is the deployment region?"
     }
   ],
@@ -96,45 +184,61 @@
     {
       "id": "supported_quote",
       "claim": "Alice lives in Berlin.",
-      "evidence": ["Alice | lives in | Berlin"],
+      "evidence": [
+        "Alice | lives in | Berlin"
+      ],
       "expect_supported": true
     },
     {
       "id": "unsupported_quote",
       "claim": "Alice lives on Mars.",
-      "evidence": ["Alice | lives in | Berlin"],
+      "evidence": [
+        "Alice | lives in | Berlin"
+      ],
       "expect_supported": false
     },
     {
       "id": "arithmetic_consistent",
       "claim": "The total is 13, since 5 + 8 = 13.",
-      "evidence": ["5", "8"],
+      "evidence": [
+        "5",
+        "8"
+      ],
       "expect_supported": true
     },
     {
       "id": "arithmetic_inconsistent",
       "claim": "The total is 20, since 5 + 8 = 20.",
-      "evidence": ["5", "8"],
+      "evidence": [
+        "5",
+        "8"
+      ],
       "expect_supported": false
     },
     {
       "id": "structural_unbalanced",
       "claim": "The result is (a + b",
-      "evidence": ["a + b = c"],
+      "evidence": [
+        "a + b = c"
+      ],
       "expect_supported": false
     }
   ],
   "verifier_end_to_end": [
     {
       "id": "reply_is_grounded",
-      "turns": ["Alice lives in Berlin."],
+      "turns": [
+        "Alice lives in Berlin."
+      ],
       "query": "Where does Alice live?",
       "reply": "Alice lives in Berlin.",
       "expect_status": "ok"
     },
     {
       "id": "reply_hallucinated",
-      "turns": ["Alice lives in Berlin."],
+      "turns": [
+        "Alice lives in Berlin."
+      ],
       "query": "Where does Alice live?",
       "reply": "Alice lives on Mars. She works at the Zorg colony.",
       "expect_status": "flagged"

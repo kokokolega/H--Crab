@@ -34,6 +34,8 @@ import unicodedata
 from dataclasses import dataclass, field
 from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
+from .df_prior import DfPrior
+
 # Acts that never assert a current-state belief. Their propositions are stored
 # as HYPOTHETICAL and must never reach ZONE A as a "current state" row.
 NON_ASSERTIVE_ACTS: frozenset = frozenset(
@@ -109,8 +111,18 @@ class AdmissionGate:
         min_content_chars: int = 1,
         max_function_word_frac: float = 0.99,
         symbol_ratio_floor: float = 0.34,
+        prior: Optional[DfPrior] = None,
+        prior_zipf_threshold: float = 6.0,
+        prior_always: bool = False,
     ) -> None:
         self.enabled = bool(enabled)
+        # Cold-start prior (data file). Only consulted while the local corpus is
+        # smaller than ``min_docs``; afterwards the learned local df decides.
+        self.prior = prior
+        self.prior_zipf_threshold = float(prior_zipf_threshold)
+        # When True the prior also reinforces the learned local statistic once the
+        # corpus is warm (otherwise it only covers the cold start).
+        self.prior_always = bool(prior_always)
         self.min_docs = int(min_docs)
         self.function_word_df_ratio = float(function_word_df_ratio)
         # Absolute document-frequency floor: a token must recur this often before
@@ -149,8 +161,15 @@ class AdmissionGate:
         discriminative content. Recurring across a *large* corpus is the signal;
         a single cold-start utterance never triggers it.
         """
-        if not term or doc_count < self.min_docs:
+        if not term:
             return False
+        prior_hit = bool(self.prior is not None
+                         and self.prior.is_function_word(term, self.prior_zipf_threshold))
+        if doc_count < self.min_docs:
+            # Cold start: the local statistic is meaningless, use the prior alone.
+            return prior_hit
+        if prior_hit and self.prior_always:
+            return True
         df = self._df(term, df_lookup)
         if df <= 0:
             return False
@@ -197,6 +216,40 @@ class AdmissionGate:
             toks.pop()
         return " ".join(toks)
 
+    # -- subject repair ---------------------------------------------------- #
+    def repair_subject(
+        self,
+        subject_surface: str,
+        predicate_surface: str,
+        df_lookup: Optional[Callable[[str], int]] = None,
+        doc_count: int = 0,
+    ) -> Tuple[str, str]:
+        """Re-attach a leaked noun phrase when the subject is only function words.
+
+        On the cold path the perception layer can emit ``The | deployment region
+        is | Frankfurt``: the real subject NP leaked into the predicate and the
+        subject slot holds a bare function word. Once the gate strips ``The`` the
+        subject is empty and the whole turn would be rejected. Here the
+        predicate's leading *content* tokens (up to its first function word) move
+        back into the subject, giving ``The deployment region | is | Frankfurt``.
+        Returns ``(subject, predicate)`` unchanged when the subject already has
+        content or no safe split exists. Uses only the learned/prior function-word
+        statistic -- no word list.
+        """
+        if not self.enabled or not (subject_surface or "").strip():
+            return subject_surface, predicate_surface
+        if self.clean_surface(subject_surface, df_lookup, doc_count):
+            return subject_surface, predicate_surface
+        toks = (predicate_surface or "").split()
+        i = 0
+        while i < len(toks) and not self.function_word(normalize_key(toks[i]), df_lookup, doc_count):
+            i += 1
+        if i == 0 or i >= len(toks):
+            # predicate starts with a function word (nothing to move) or has no
+            # function word at all (cannot tell where the noun phrase ends).
+            return subject_surface, predicate_surface
+        return f"{subject_surface} {' '.join(toks[:i])}".strip(), " ".join(toks[i:])
+
     # -- entity admission -------------------------------------------------- #
     def admit_entity(
         self,
@@ -234,10 +287,17 @@ class AdmissionGate:
         act: str = "ASSERT",
         df_lookup: Optional[Callable[[str], int]] = None,
         doc_count: int = 0,
+        keep_subject: bool = False,
     ) -> HygieneDecision:
-        """Validate a candidate ``(s, p, o)`` before it is persisted."""
+        """Validate a candidate ``(s, p, o)`` before it is persisted.
+
+        ``keep_subject`` skips function-word stripping of the subject; the engine
+        sets it for the cold-start fallback where the subject ("I") was already
+        deliberately kept.
+        """
         flags: List[str] = []
-        subj_clean = self.clean_surface(subject_surface, df_lookup, doc_count)
+        subj_clean = (subject_surface or "").strip() if keep_subject else \
+            self.clean_surface(subject_surface, df_lookup, doc_count)
         if content_chars(subj_clean) < self.min_content_chars:
             return HygieneDecision(False, "no_content_subject", cleaned=subj_clean)
 
@@ -376,11 +436,23 @@ def split_correction(text: str, act: str) -> Tuple[bool, str]:
     punctuation and the length of the meta prefix (in tokens). No lexical list
     ("actually", "correction", ...) is consulted, so this works in any language.
     """
-    if act in CORRECTIVE_ACTS:
-        return True, (text or "").strip()
     raw = (text or "").strip()
     if not raw:
         return False, raw
+    # The structural meta-prefix split runs *first*, even when the learned head
+    # already says CORRECT. Otherwise an act-based correction short-circuits and
+    # the meta prefix ("Please correct: ...") is never stripped, so the prefix
+    # leaks into the proposition as its subject (``Please | correct ... | X``).
+    structural, tail = structural_split(raw)
+    if structural:
+        return True, tail
+    if act in CORRECTIVE_ACTS:
+        return True, raw
+    return False, raw
+
+
+def structural_split(raw: str) -> Tuple[bool, str]:
+    """Return ``(True, tail)`` when ``raw`` opens with a short meta prefix."""
     strong = _strong_boundary_codepoints()
     weak = _weak_boundary_codepoints()
     for i, ch in enumerate(raw):
@@ -413,6 +485,7 @@ __all__ = [
     "CORRECTIVE_ACTS",
     "detect_correction_intent",
     "split_correction",
+    "structural_split",
     "normalize_key",
     "content_chars",
 ]

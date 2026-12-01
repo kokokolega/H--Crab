@@ -21,13 +21,17 @@ from typing import Any, Dict, List, Optional, Sequence
 
 from ..config.settings import Settings, get_settings
 from ..omni.graph_hygiene import (
+    CORRECTIVE_ACTS,
     NON_ASSERTIVE_ACTS,
     AdmissionGate,
+    HygieneDecision,
     SafetyTagger,
     detect_correction_intent,
     normalize_key,
     split_correction,
+    structural_split,
 )
+from ..omni.df_prior import DfPrior
 from ..omni.verifier import ClaimVerifier
 from .compiler import ContextCompiler
 from .hypergraph import BitemporalHypergraph, EntityResolver, NLIStateMachine, Verdict
@@ -95,6 +99,10 @@ class NeuralHCrabEngine:
             function_word_df_ratio=self.settings.hygiene_function_word_df_ratio,
             min_content_chars=self.settings.hygiene_min_content_chars,
             max_function_word_frac=self.settings.hygiene_max_function_word_frac,
+            prior=(DfPrior.load(self.settings.head_file("df_prior.json"))
+                   if self.settings.hygiene_df_prior_enabled else None),
+            prior_zipf_threshold=self.settings.hygiene_df_prior_zipf_threshold,
+            prior_always=self.settings.hygiene_df_prior_always,
         )
         self.safety = SafetyTagger(enabled=self.settings.safety_pin_enabled,
                                    lexicon=self._load_safety_lexicon())
@@ -166,6 +174,32 @@ class NeuralHCrabEngine:
             embedding=self.backend.encode_one(surface, mode="passage"),
         )
         return self.resolver.resolve(span, tx)
+
+    def _restates_existing(self, perception: Any, df_lookup: Any, docs: int) -> bool:
+        """True when any proposition of ``perception`` restates a *current* fact.
+
+        Matching is exact on the normalised, gate-cleaned subject surface and the
+        predicate surface -- deliberately conservative: a paraphrased relation is
+        treated as a new assertion and left to the NLI machine, never forced.
+        """
+        existing = self.store.active_props()
+        if not existing:
+            return False
+        for raw in perception.raw_propositions:
+            subj = raw.subject_surface
+            if not subj and isinstance(raw.subject_idx, int) and 0 <= raw.subject_idx < len(perception.entities):
+                subj = perception.entities[raw.subject_idx].surface
+            subj, pred = self.hygiene.repair_subject(subj or "", raw.predicate_surface,
+                                                     df_lookup=df_lookup, doc_count=docs)
+            subj_key = normalize_key(self.hygiene.clean_surface(subj, df_lookup, docs) or subj)
+            pred_key = normalize_key(pred)
+            if not subj_key:
+                continue
+            for p in existing:
+                if (normalize_key(p.predicate_surface) == pred_key
+                        and normalize_key(self._entity_surface(p.subject_id)) == subj_key):
+                    return True
+        return False
 
     def _record_trace(self, kind: str, payload: Dict[str, Any], session: str = "") -> None:
         """Persist a structured request trace (observability, item 6)."""
@@ -259,6 +293,9 @@ class NeuralHCrabEngine:
                 )
                 if not subj_src:
                     continue
+                pred_surface = raw.predicate_surface
+                subj_src, pred_surface = self.hygiene.repair_subject(
+                    subj_src, pred_surface, df_lookup=df_lookup, doc_count=docs)
                 d_subj = self.hygiene.admit_entity(subj_src, df_lookup=df_lookup, doc_count=docs)
                 if not d_subj.admitted:
                     continue
@@ -270,19 +307,19 @@ class NeuralHCrabEngine:
                         continue
                     obj_clean = d_obj.cleaned
                 d_prop = self.hygiene.admit_proposition(
-                    subject_surface=d_subj.cleaned, predicate_surface=raw.predicate_surface,
+                    subject_surface=d_subj.cleaned, predicate_surface=pred_surface,
                     object_surface=obj_clean, act=act, df_lookup=df_lookup, doc_count=docs,
                 )
                 if not d_prop.admitted:
                     continue
                 subject_id = self._resolve_surface(d_subj.cleaned, tx)
-                predicate_id = self.store.resolve_predicate(raw.predicate_surface, raw.predicate_embedding)
+                predicate_id = self.store.resolve_predicate(pred_surface, raw.predicate_embedding)
                 object_id = self._resolve_surface(obj_clean, tx) if obj_clean else None
                 prop = Proposition(
                     prop_id=stable_id("prop", row.source_turn, subject_id, predicate_id,
                                       object_id or raw.object_literal or "", round(raw.polarity, 2)),
                     subject_id=subject_id, predicate_id=predicate_id,
-                    predicate_surface=raw.predicate_surface, object_id=object_id,
+                    predicate_surface=pred_surface, object_id=object_id,
                     object_literal=raw.object_literal, polarity=raw.polarity, modal=raw.modal,
                     act=act, confidence=raw.confidence, valid_from=row.valid_from, valid_to=None,
                     tx_from=tx, tx_to=None,
@@ -290,7 +327,7 @@ class NeuralHCrabEngine:
                     meta={"sentence": raw.sentence, "reextracted_from": row.prop_id},
                     safety_pinned=self.safety.classify(
                         hint=False, act=act, subject=d_subj.cleaned,
-                        predicate=raw.predicate_surface, object_=obj_clean),
+                        predicate=pred_surface, object_=obj_clean),
                 )
                 result = TurnResult(turn_id=row.source_turn, text=raw_text, speaker=row.speaker,
                                     tx_time=tx, valid_time=row.valid_from)
@@ -355,15 +392,29 @@ class NeuralHCrabEngine:
         # and forced to the CORRECT act so the NLI machine supersedes the old
         # belief, rather than storing a competing ACTIVE claim.
         act_raw = str(perception.act.get("act", "ASSERT"))
-        corrective, substance = split_correction(text, act_raw)
-        if corrective:
-            if substance and normalize_key(substance) != normalize_key(text):
-                perception = self.pipeline.ingest(
-                    substance, speaker=speaker, turn_id=tid,
+        corrective = False
+        is_prefixed, tail = structural_split(text.strip())
+        if is_prefixed:
+            # A short "<prefix>: <clause>" is only a *correction* when the clause
+            # restates a fact that already exists (same subject + relation).
+            # Otherwise the prefix is ordinary content ("In Berlin, ...",
+            # "Reminder: ...") and forcing CORRECT would silently supersede a
+            # sibling fact (e.g. "speaks Spanish" -> "speaks French").
+            if tail and normalize_key(tail) != normalize_key(text):
+                amended = self.pipeline.ingest(
+                    tail, speaker=speaker, turn_id=tid,
                     df_lookup=df_lookup, doc_count=docs, structured_hints=hints,
                 )
-            perception.act["act"] = "CORRECT"
-            perception.act["act_confidence"] = max(float(perception.act.get("act_confidence", 0.5)), 0.95)
+                if self._restates_existing(amended, df_lookup, docs):
+                    perception = amended
+                    corrective = True
+                    perception.act["act"] = "CORRECT"
+                    perception.act["act_confidence"] = max(
+                        float(perception.act.get("act_confidence", 0.5)), 0.95)
+        elif act_raw in CORRECTIVE_ACTS:
+            corrective = True
+            perception.act["act_confidence"] = max(
+                float(perception.act.get("act_confidence", 0.5)), 0.95)
 
         # update language-agnostic IDF statistics
         self.store.bump_df(t.norm for t in perception.tokens if t.kind in ("word", "char"))
@@ -371,13 +422,20 @@ class NeuralHCrabEngine:
 
         # 1) canonicalise entities
         canon: Dict[int, str] = {}
+        span_surface: Dict[int, str] = {i: sp.surface for i, sp in enumerate(perception.entities)}
         for idx, span in enumerate(perception.entities):
+            # Junk spans ("The", "What", "In") never become entity rows. This is
+            # where the stored entity table gets polluted, so the admission gate
+            # (learned df once warm, the cold-start prior before that) runs here.
+            if not self.hygiene.admit_entity(span.surface, df_lookup=df_lookup, doc_count=docs).admitted:
+                continue
             canon[idx] = self.resolver.resolve(span, tx)
 
         # 2) build propositions
         result = TurnResult(
             turn_id=tid, text=text, speaker=speaker, tx_time=tx, valid_time=valid,
-            entities=perception.entities, notes=list(perception.notes),
+            entities=[sp for i, sp in enumerate(perception.entities) if i in canon],
+            notes=list(perception.notes),
             acts=[{"act": perception.act.get("act"), "confidence": perception.act.get("act_confidence"),
                    "polarity": perception.act.get("polarity"), "modal": perception.act.get("modal")}],
         )
@@ -386,16 +444,31 @@ class NeuralHCrabEngine:
         rejections: List[Dict[str, Any]] = []
 
         for raw in perception.raw_propositions:
-            subj_src = raw.subject_surface or self._entity_surface(canon.get(raw.subject_idx, ""))
+            # Entity rows the gate skipped have no canonical surface; fall back to the
+            # raw span so the proposition-level repair/fallback can still decide.
+            subj_src = (raw.subject_surface or self._entity_surface(canon.get(raw.subject_idx, ""))
+                        or span_surface.get(raw.subject_idx, ""))
             if raw.object_surface:
                 obj_src = raw.object_surface
             elif raw.object_idx is not None:
-                obj_src = self._entity_surface(canon.get(raw.object_idx, ""))
+                obj_src = (self._entity_surface(canon.get(raw.object_idx, ""))
+                           or span_surface.get(raw.object_idx, ""))
             else:
                 obj_src = raw.object_literal or ""
 
+            pred_surface = raw.predicate_surface
+            subj_src, pred_surface = self.hygiene.repair_subject(
+                subj_src, pred_surface, df_lookup=df_lookup, doc_count=docs)
             # -- admission gate (item 1) ---------------------------------- #
             d_subj = self.hygiene.admit_entity(subj_src, df_lookup=df_lookup, doc_count=docs)
+            if (not d_subj.admitted and d_subj.reason == "function_word_only"
+                    and docs < self.hygiene.min_docs and subj_src.strip()):
+                # Cold start, subject is only prior-flagged function words and could
+                # not be repaired ("I", "We", "My"). Rejecting would push a
+                # first-person fact -- e.g. an allergy -- to PENDING, so keep the
+                # raw subject: recall over precision until the corpus is warm.
+                d_subj = HygieneDecision(True, "cold_unrepaired_subject",
+                                         cleaned=subj_src.strip(), flags=["cold_unrepaired_subject"])
             if not d_subj.admitted:
                 rejections.append({"stage": "entity:subject", "surface": subj_src, **d_subj.to_dict()})
                 continue
@@ -408,33 +481,34 @@ class NeuralHCrabEngine:
                 obj_clean = d_obj.cleaned
             d_prop = self.hygiene.admit_proposition(
                 subject_surface=d_subj.cleaned,
-                predicate_surface=raw.predicate_surface,
+                predicate_surface=pred_surface,
                 object_surface=obj_clean,
                 act=act,
                 df_lookup=df_lookup,
                 doc_count=docs,
+                keep_subject="cold_unrepaired_subject" in d_subj.flags,
             )
             if not d_prop.admitted:
                 rejections.append({
                     "stage": "proposition", "subject": d_subj.cleaned,
-                    "predicate": raw.predicate_surface, "object": obj_clean, **d_prop.to_dict(),
+                    "predicate": pred_surface, "object": obj_clean, **d_prop.to_dict(),
                 })
                 continue
 
             subject_id = self._resolve_surface(d_subj.cleaned, tx)
-            predicate_id = self.store.resolve_predicate(raw.predicate_surface, raw.predicate_embedding)
+            predicate_id = self.store.resolve_predicate(pred_surface, raw.predicate_embedding)
             object_id = self._resolve_surface(obj_clean, tx) if obj_clean else None
             obj_key = object_id or raw.object_literal or ""
             pinned = self.safety.classify(
                 hint=bool(hints.get("safety_pinned") or hints.get("safety")),
                 act=act, subject=d_subj.cleaned,
-                predicate=raw.predicate_surface, object_=obj_clean,
+                predicate=pred_surface, object_=obj_clean,
             )
             prop = Proposition(
                 prop_id=stable_id("prop", tid, subject_id, predicate_id, obj_key, round(raw.polarity, 2)),
                 subject_id=subject_id,
                 predicate_id=predicate_id,
-                predicate_surface=raw.predicate_surface,
+                predicate_surface=pred_surface,
                 object_id=object_id,
                 object_literal=raw.object_literal,
                 polarity=raw.polarity,

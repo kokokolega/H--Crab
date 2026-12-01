@@ -210,6 +210,11 @@ class Settings:
     hygiene_function_word_df_ratio: float = 0.60
     hygiene_min_content_chars: int = 1
     hygiene_max_function_word_frac: float = 0.99
+    # Cold-start prior: a *data file* (models/df_prior.json, built offline by
+    # scripts/build_df_prior.py) consulted only while doc_count < hygiene_min_docs.
+    hygiene_df_prior_enabled: bool = True
+    hygiene_df_prior_zipf_threshold: float = 6.0
+    hygiene_df_prior_always: bool = True
     # Divergent claims from different sources that are near-duplicates in
     # embedding space but disagree on the object -> retained as DISPUTED.
     claim_conflict_similarity: float = 0.62
