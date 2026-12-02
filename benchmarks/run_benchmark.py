@@ -80,6 +80,50 @@ def _restrict(convs, max_convs: int, limit: int, full: bool, seed: int):
     return out
 
 
+def _hint(msg: str) -> str:
+    """Plain-language next step for the usual provider failures."""
+    m = msg.lower()
+    if "401" in m or "user not found" in m or "invalid api key" in m or "incorrect api key" in m:
+        return "the API key is rejected: re-copy the whole key (no spaces/quotes) and check it belongs to this provider."
+    if "402" in m or "insufficient" in m or "credit" in m or "quota" in m:
+        return "the account has no credit/quota: add a little balance with the provider."
+    if "404" in m or "does not exist" in m or "model" in m and "not" in m:
+        return ("the model name is not valid for this provider: with an OpenAI key use LLM_MODEL=gpt-4o-mini "
+                "(or unset it); with OpenRouter use openai/gpt-4o-mini.")
+    if "429" in m or "rate" in m:
+        return "rate limited: wait a minute and retry, or use a different model."
+    if "getaddrinfo" in m or "timed out" in m or "urlopen" in m or "connection" in m:
+        return "network problem: check internet / proxy / firewall."
+    return "see the provider message above."
+
+
+def _preflight(reader, judge) -> None:
+    """One tiny reader call and one tiny judge call *before* the slow ingest.
+
+    Without this a bad key costs a full ingest (~1-2 min) and then marks every
+    question as errored. Offline stubs make no network call and are skipped.
+    """
+    from benchmarks.datasets.schema import Question
+
+    if not isinstance(reader, ExtractiveReader):
+        try:
+            out = reader.answer("What colour is the sky?", '- turn (1 May 2023) A: "The sky is blue."')
+        except Exception as err:
+            msg = str(err)[:400]
+            print(f"\n[preflight FAILED] reader {reader.name}: {msg}\n  -> {_hint(msg)}", file=sys.stderr)
+            raise SystemExit(2)
+        print(f"[preflight ok] reader {reader.name} answered: {out.text[:60]!r}")
+    if judge.uses_llm:
+        try:
+            judge.grade(Question(question_id="preflight", question="What colour is the sky?",
+                                 answer="blue", category="single-hop"), "blue")
+        except Exception as err:
+            msg = str(err)[:400]
+            print(f"\n[preflight FAILED] judge {judge.name}: {msg}\n  -> {_hint(msg)}", file=sys.stderr)
+            raise SystemExit(2)
+        print(f"[preflight ok] judge {judge.name}")
+
+
 def _backend_of(adapter) -> str:
     sess = getattr(adapter, "_session", None)
     try:
@@ -118,6 +162,8 @@ def run(args: argparse.Namespace) -> int:
     n_q = sum(len(c.questions) for c in convs)
     reader = _make_reader(args.reader)
     judge = _make_judge(args.judge)
+    if not args.skip_preflight:
+        _preflight(reader, judge)
     systems = [s.strip() for s in args.systems.split(",") if s.strip()]
     for s in systems:
         if s not in REGISTRY:
@@ -148,6 +194,7 @@ def run(args: argparse.Namespace) -> int:
                 continue
             ing = {"turns": 0, "failed_turns": 0, "external_llm_tokens": 0, "lat": []}
             done = 0
+            consec_err, any_ok = 0, False
             for ci, conv in enumerate(convs, 1):
                 adapter.reset(conv.conversation_id)
                 if system == "hcrab":
@@ -183,14 +230,22 @@ def run(args: argparse.Namespace) -> int:
                             rec["gold_in_context"], rec["gold_token_recall"] = hit, round(trec, 4)
                         if args.keep_memory:
                             rec["memory"] = qr.memory
+                        any_ok, consec_err = True, 0
                     except Exception as err:  # one bad question must not kill the run
                         meta["errors"] += 1
+                        consec_err += 1
+                        if meta["errors"] == 1:
+                            print(f"  [error] first failure ({system}): {str(err)[:300]}\n  -> {_hint(str(err))}",
+                                  file=sys.stderr, flush=True)
                         rec.update({"prediction": ABSTAIN_TEXT, "correct": False, "f1": 0.0, "error": str(err)[:300],
                                     "abstention_expected": bool(q.is_abstention), "abstained": True,
                                     "false_abstention": False, "context_tokens": 0, "retrieval_latency_ms": 0.0})
                     records.append(rec)
                     fh.write(json.dumps(rec, ensure_ascii=False) + "\n")
                     fh.flush()
+                    if not any_ok and consec_err >= 5:
+                        _score_report(records, {**meta, "warnings": warnings + ["aborted: first 5 questions all failed"]}, out)
+                        raise SystemExit(f"aborted: the first {consec_err} questions of {system} all failed (see [error] above)")
                     done += 1
                     if done % 25 == 0:
                         acc = sum(1 for r in records if r["system"] == system and r["correct"]) / max(1, done)
@@ -232,6 +287,7 @@ def main(argv: Optional[List[str]] = None) -> int:
     ap.add_argument("--judge", choices=["auto", "deterministic", "llm"], default="auto")
     ap.add_argument("--transport", choices=["direct", "http"], default="direct", help="H-CRAB transport")
     ap.add_argument("--no-download", action="store_true")
+    ap.add_argument("--skip-preflight", action="store_true", help="skip the tiny reader/judge connectivity check")
     ap.add_argument("--keep-memory", action="store_true", help="store each compiled MEMORY block in records.jsonl")
     ap.add_argument("--out", default="")
     ap.add_argument("--rescore", action="store_true", help="rebuild reports from --out/records.jsonl")

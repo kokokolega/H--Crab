@@ -68,6 +68,34 @@ class Metrics(unittest.TestCase):
         self.assertEqual(s["accuracy"], 0.5)
 
 
+class Preflight(unittest.TestCase):
+    def test_failing_reader_stops_before_ingest(self):
+        from benchmarks.run_benchmark import _hint, _preflight
+
+        class _Boom:
+            name = "boom"
+
+            def answer(self, q, m):
+                raise RuntimeError("reader provider HTTP 401: User not found")
+
+        class _Judge:
+            uses_llm = False
+            name = "j"
+
+        with self.assertRaises(SystemExit) as cm:
+            _preflight(_Boom(), _Judge())
+        self.assertEqual(cm.exception.code, 2)
+        self.assertIn("key", _hint("HTTP 401: User not found"))
+        self.assertIn("LLM_MODEL", _hint("HTTP 404: model does not exist"))
+
+    def test_stubs_are_skipped(self):
+        from benchmarks.judge import Judge
+        from benchmarks.readers import ExtractiveReader
+        from benchmarks.run_benchmark import _preflight
+
+        _preflight(ExtractiveReader(), Judge(prefer_llm=False))  # must not raise
+
+
 class EndToEnd(unittest.TestCase):
     def test_cli_smoke_on_baselines(self):
         from benchmarks.run_benchmark import main
