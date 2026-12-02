@@ -83,17 +83,19 @@ def _restrict(convs, max_convs: int, limit: int, full: bool, seed: int):
 def _hint(msg: str) -> str:
     """Plain-language next step for the usual provider failures."""
     m = msg.lower()
-    if "401" in m or "user not found" in m or "invalid api key" in m or "incorrect api key" in m:
-        return "the API key is rejected: re-copy the whole key (no spaces/quotes) and check it belongs to this provider."
-    if "402" in m or "insufficient" in m or "credit" in m or "quota" in m:
-        return "the account has no credit/quota: add a little balance with the provider."
-    if "404" in m or "does not exist" in m or "model" in m and "not" in m:
-        return ("the model name is not valid for this provider: with an OpenAI key use LLM_MODEL=gpt-4o-mini "
-                "(or unset it); with OpenRouter use openai/gpt-4o-mini.")
-    if "429" in m or "rate" in m:
-        return "rate limited: wait a minute and retry, or use a different model."
-    if "getaddrinfo" in m or "timed out" in m or "urlopen" in m or "connection" in m:
-        return "network problem: check internet / proxy / firewall."
+    if "503" in m or "unavailable" in m or "high demand" in m or "overloaded" in m:
+        return "the provider is overloaded (retries exhausted): try again in a few minutes or use another model."
+    if "429" in m or "rate limit" in m or "resource_exhausted" in m or "quota" in m and "exceeded" in m:
+        return "rate limited / quota exceeded: wait a minute, lower --limit, or use a model with a higher quota."
+    if "402" in m or "insufficient" in m or "credit" in m or "billing" in m:
+        return "the account has no credit: add a small balance with the provider."
+    if "401" in m or "403" in m or "user not found" in m or "api key" in m or "permission" in m:
+        return "the key is rejected: re-copy the whole key (no spaces/quotes) and check it belongs to this provider."
+    if "404" in m or "does not exist" in m or "no longer available" in m or "not found" in m:
+        return ("the model name is not valid for this provider (read the message above for the suggested name). "
+                "OpenAI: gpt-4o-mini; OpenRouter: openai/gpt-4o-mini.")
+    if "getaddrinfo" in m or "network error" in m or "timed out" in m or "connection" in m:
+        return "network problem: check internet / proxy / firewall / LLM_BASE_URL."
     return "see the provider message above."
 
 

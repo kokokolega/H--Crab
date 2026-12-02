@@ -34,6 +34,7 @@ if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
 from neural_hcrab.hcrab_core.chat_session import build_prompt  # noqa: E402
+from .http import post_json  # noqa: E402
 from neural_hcrab.config.settings import estimate_token_count  # noqa: E402
 
 ABSTAIN_TEXT = "I don't know."
@@ -191,12 +192,6 @@ class LlmReader(MemoryReader):
     def available() -> bool:
         return reader_config_from_env() is not None
 
-    def _post(self, url: str, body: dict, headers: dict) -> dict:
-        req = urllib.request.Request(url, data=json.dumps(body).encode("utf-8"),
-                                     headers=headers, method="POST")
-        with urllib.request.urlopen(req, timeout=self.config["timeout"]) as resp:
-            return json.loads(resp.read().decode("utf-8"))
-
     def answer(self, question: str, memory: str) -> ReaderOutput:
         prompt = build_prompt(memory, question)
         headers = {"Content-Type": "application/json",
@@ -211,11 +206,8 @@ class LlmReader(MemoryReader):
             "max_tokens": 256,
             "messages": [{"role": "user", "content": prompt}],
         }
-        try:
-            payload = self._post(f"{self.config['base_url']}/chat/completions", body, headers)
-        except urllib.error.HTTPError as err:  # pragma: no cover - network dependent
-            detail = err.read().decode("utf-8", "ignore")[:300]
-            raise RuntimeError(f"reader provider HTTP {err.code}: {detail}") from err
+        payload = post_json(f"{self.config['base_url']}/chat/completions", body, headers,
+                            timeout=self.config["timeout"], label="reader provider")
         text = ""
         try:
             text = (payload.get("choices") or [{}])[0].get("message", {}).get("content", "") or ""

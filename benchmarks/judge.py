@@ -29,6 +29,7 @@ from collections import Counter
 from dataclasses import dataclass
 from typing import Dict, Optional
 
+from .http import post_json
 from .readers import reader_config_from_env
 
 _ARTICLES = {"a", "an", "the"}
@@ -180,14 +181,10 @@ class Judge:
                 {"role": "user", "content": rubric},
             ],
         }
-        try:
-            req = urllib.request.Request(f"{cfg['base_url']}/chat/completions",
-                                         data=json.dumps(body).encode("utf-8"),
-                                         headers=headers, method="POST")
-            with urllib.request.urlopen(req, timeout=cfg["timeout"]) as resp:
-                payload = json.loads(resp.read().decode("utf-8"))
-        except (urllib.error.URLError, OSError, ValueError):  # pragma: no cover - network dependent
-            return "", 0, 0
+        # Errors propagate (after retries): a provider failure must never be scored
+        # as an INCORRECT answer. The runner records it as an error instead.
+        payload = post_json(f"{cfg['base_url']}/chat/completions", body, headers,
+                            timeout=cfg["timeout"], label="judge provider")
         text = ""
         try:
             text = (payload.get("choices") or [{}])[0].get("message", {}).get("content", "") or ""
