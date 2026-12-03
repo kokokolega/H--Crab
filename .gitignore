@@ -4,3 +4,4 @@ __pycache__/
 data/sessions/
 .env
 benchmarks/results/
+benchmarks/datasets/data/raw/
