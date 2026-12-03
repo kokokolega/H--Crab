@@ -14,7 +14,7 @@ from __future__ import annotations
 
 from typing import Callable, Dict, List, Optional
 
-from . import locomo, longmemeval
+from . import golden, locomo, longmemeval
 from ._io import RAW_DIR, DatasetUnavailable, download, load_json_cached
 from .schema import (
     ABSTENTION_CATEGORIES,
@@ -31,6 +31,7 @@ REGISTRY: Dict[str, Callable[..., List[Conversation]]] = {
     "longmemeval_oracle": lambda **kw: longmemeval.load(split="longmemeval_oracle", **kw),
     "longmemeval_s": lambda **kw: longmemeval.load(split="longmemeval_s", **kw),
     "longmemeval_m": lambda **kw: longmemeval.load(split="longmemeval_m", **kw),
+    "golden": golden.load,
 }
 
 
@@ -58,6 +59,7 @@ __all__ = [
     "load_dataset",
     "locomo",
     "longmemeval",
+    "golden",
     "RAW_DIR",
     "DatasetUnavailable",
     "download",

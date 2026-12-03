@@ -31,12 +31,27 @@ from fastapi import FastAPI, HTTPException
 from pydantic import BaseModel, Field
 
 from .hcrab_core.chat_session import NeuralHCrabSession
+from .hcrab_core.raw_vault import normalize_user_id
 
 # ``.../neural_hcrab/api_server.py`` -> repo root is ``.../``
 _REPO_ROOT = Path(__file__).resolve().parents[1]
 DEFAULT_SESSIONS_DIR = _REPO_ROOT / "data" / "sessions"
 
 _SESSION_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$")
+
+
+def _validate_user_id(user_id: Optional[str]) -> Optional[str]:
+    """Boundary validation for the optional ownership key.
+
+    Empty/absent -> ``None`` (single-tenant default). A malformed key is
+    rejected with HTTP 400 instead of surfacing as an opaque 500 from the vault.
+    """
+    if user_id is None or not str(user_id).strip():
+        return None
+    try:
+        return normalize_user_id(user_id)
+    except ValueError as err:
+        raise HTTPException(status_code=400, detail=str(err))
 
 
 # --------------------------------------------------------------------------- #
@@ -56,16 +71,30 @@ class IngestRequest(BaseModel):
         description="Epoch-second *world* time the turn happened (e.g. a dataset "
         "session date); defaults to the ingest wall-clock when omitted.",
     )
+    user_id: Optional[str] = Field(
+        None,
+        description="Ownership key for the raw vault (default 'default'); "
+        "enforced across storage, retrieval and cleanup.",
+    )
 
 
 class ResetRequest(BaseModel):
     session_id: str = Field(..., description="Session to clear and reinitialise")
+    user_id: Optional[str] = Field(
+        None,
+        description="When set, purge *only* that owner's raw turns + episode log "
+        "from the live session instead of deleting the whole session DB.",
+    )
 
 
 class ResetResponse(BaseModel):
     session_id: str
     reset: bool
     removed: bool = Field(False, description="True when an existing session DB was deleted")
+    purged: Dict[str, int] = Field(
+        default_factory=dict, description="Rows removed when purging a single owner"
+    )
+    user_id: Optional[str] = Field(None, description="Owner-scoped reset target")
 
 
 class IngestResponse(BaseModel):
@@ -113,6 +142,13 @@ class VerifyResponse(BaseModel):
 class TracesResponse(BaseModel):
     session_id: str
     traces: List[Dict[str, Any]]
+
+
+class RawTurnsResponse(BaseModel):
+    session_id: str
+    user_id: Optional[str] = None
+    count: int
+    turns: List[Dict[str, Any]]
 
 
 class HealthResponse(BaseModel):
@@ -200,6 +236,25 @@ class SessionRegistry:
                     pass
         return removed
 
+    def purge_user(self, session_id: str, user_id: str) -> Dict[str, int]:
+        """Owner-scoped cleanup: delete one ``user_id``'s raw turns + episode log.
+
+        Unlike :meth:`reset` (which deletes the whole session DB), this leaves
+        other owners' data in the same session untouched. Returns the rows
+        removed; an unknown session with no on-disk DB removes nothing.
+        """
+        with self._lock:
+            session = self._items.get(session_id)
+            if session is None:
+                base = self.db_path(session_id)
+                if not base.exists():
+                    return {"raw_vault": 0, "episodes": 0}
+                session = NeuralHCrabSession(
+                    str(base), max_context_tokens=self.max_context_tokens
+                )
+                self._items[session_id] = session
+            return session.engine.raw_vault.purge(user_id)
+
     def backend_name(self) -> str:
         """Backend label of the first live session (empty registry -> default)."""
         with self._lock:
@@ -251,12 +306,14 @@ def create_app(
     @app.post("/ingest", response_model=IngestResponse)
     def ingest(req: IngestRequest) -> IngestResponse:
         session_id = registry.validate(req.session_id)
+        user_id = _validate_user_id(req.user_id)
         session = registry.get(session_id)
         turn = session.record_turn(
             req.user_message,
             req.assistant_reply,
             speaker=req.speaker or "user",
             valid_time=req.valid_time,
+            user_id=user_id,
         )
         return IngestResponse(
             session_id=session_id,
@@ -269,6 +326,15 @@ def create_app(
     @app.post("/reset", response_model=ResetResponse)
     def reset(req: ResetRequest) -> ResetResponse:
         session_id = registry.validate(req.session_id)
+        user_id = _validate_user_id(req.user_id)
+        if user_id is not None:
+            # Owner-scoped cleanup: purge only this owner's raw turns + episode
+            # log from the live session, leaving other owners untouched.
+            purged = registry.purge_user(session_id, user_id)
+            return ResetResponse(
+                session_id=session_id, reset=True, removed=False,
+                purged=purged, user_id=user_id,
+            )
         removed = registry.reset(session_id)
         return ResetResponse(session_id=session_id, reset=True, removed=removed)
 
@@ -310,6 +376,15 @@ def create_app(
         sid = registry.validate(session_id)
         session = registry.get(sid)
         return TracesResponse(session_id=sid, traces=session.traces(limit=limit))
+
+    @app.get("/raw", response_model=RawTurnsResponse)
+    def raw(session_id: str, user_id: Optional[str] = None, limit: int = 100) -> RawTurnsResponse:
+        """Read turns verbatim from the lossless raw vault (owner-scoped)."""
+        sid = registry.validate(session_id)
+        uid = _validate_user_id(user_id)
+        session = registry.get(sid)
+        turns = session.raw_turns(user_id=uid, limit=limit)
+        return RawTurnsResponse(session_id=sid, user_id=uid, count=len(turns), turns=turns)
 
     return app
 

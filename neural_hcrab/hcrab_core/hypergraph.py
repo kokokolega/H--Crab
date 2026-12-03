@@ -293,15 +293,39 @@ CREATE TABLE IF NOT EXISTS episodes(
     act        TEXT,
     text       TEXT,
     entities   TEXT,
-    props      TEXT
+    props      TEXT,
+    user_id    TEXT DEFAULT 'default'
 );
 CREATE INDEX IF NOT EXISTS idx_episodes_tx ON episodes(tx);
+CREATE INDEX IF NOT EXISTS idx_episodes_user ON episodes(user_id);
 
 CREATE TABLE IF NOT EXISTS episode_vectors(
     turn_id TEXT PRIMARY KEY,
     dim     INTEGER,
     vec     BLOB
 );
+
+-- Lossless raw vault: an append-only, content-addressed log of every ingested
+-- turn (user *and* assistant/system), independent of the lossy derived graph.
+-- Rows are never mutated in place; ``raw_id`` is a content hash so a replayed
+-- turn is idempotent (``INSERT OR IGNORE``). ``user_id`` is the ownership key
+-- enforced across storage, retrieval and cleanup.
+CREATE TABLE IF NOT EXISTS raw_vault(
+    raw_id       TEXT PRIMARY KEY,
+    user_id      TEXT NOT NULL DEFAULT 'default',
+    session      TEXT DEFAULT '',
+    turn_id      TEXT DEFAULT '',
+    role         TEXT DEFAULT 'user',
+    speaker      TEXT DEFAULT '',
+    valid_time   REAL,
+    tx           REAL,
+    content_hash TEXT,
+    text         TEXT,
+    meta         TEXT
+);
+CREATE INDEX IF NOT EXISTS idx_raw_user ON raw_vault(user_id);
+CREATE INDEX IF NOT EXISTS idx_raw_turn ON raw_vault(turn_id);
+CREATE INDEX IF NOT EXISTS idx_raw_hash ON raw_vault(content_hash);
 
 CREATE TABLE IF NOT EXISTS doc_freq(term TEXT PRIMARY KEY, df INTEGER);
 
@@ -448,6 +472,14 @@ class BitemporalHypergraph:
         if "needs_reextraction" not in cols:
             self.conn.execute("ALTER TABLE propositions ADD COLUMN needs_reextraction INTEGER DEFAULT 0")
         self.conn.execute("CREATE INDEX IF NOT EXISTS idx_props_safety ON propositions(safety_pinned)")
+        # ``user_id`` ownership column on the episode log (added after the first
+        # schema revision). ``CREATE TABLE IF NOT EXISTS`` never alters an
+        # existing table, so an older DB is upgraded in place; existing rows
+        # backfill to the default owner.
+        ep_cols = {r["name"] for r in self.conn.execute("PRAGMA table_info(episodes)")}
+        if "user_id" not in ep_cols:
+            self.conn.execute("ALTER TABLE episodes ADD COLUMN user_id TEXT DEFAULT 'default'")
+        self.conn.execute("CREATE INDEX IF NOT EXISTS idx_episodes_user ON episodes(user_id)")
 
     # -- connection -------------------------------------------------------- #
     def _configure(self, s: Settings) -> None:
@@ -1013,12 +1045,13 @@ class BitemporalHypergraph:
 
     # -- episodes ---------------------------------------------------------- #
     def log_episode(self, turn_id: str, tx: float, valid_time: float, speaker: str, act: str,
-                    text: str, entities: List[Dict[str, Any]], props: List[Dict[str, Any]]) -> None:
+                    text: str, entities: List[Dict[str, Any]], props: List[Dict[str, Any]],
+                    user_id: str = "default") -> None:
         with self.conn:
             self.conn.execute(
-                "INSERT OR REPLACE INTO episodes(turn_id, tx, valid_time, speaker, act, text, entities, props) "
-                "VALUES(?,?,?,?,?,?,?,?)",
-                (turn_id, tx, valid_time, speaker, act, text, json.dumps(entities), json.dumps(props)),
+                "INSERT OR REPLACE INTO episodes(turn_id, tx, valid_time, speaker, act, text, entities, props, user_id) "
+                "VALUES(?,?,?,?,?,?,?,?,?)",
+                (turn_id, tx, valid_time, speaker, act, text, json.dumps(entities), json.dumps(props), user_id),
             )
 
     def put_episode_vectors(self, items: Sequence[Tuple[str, Sequence[float]]]) -> None:
@@ -1045,13 +1078,19 @@ class BitemporalHypergraph:
             out[r["turn_id"]] = list(a)
         return out
 
-    def recent_episodes(self, limit: int = 12, as_of_tx: Optional[float] = None) -> List[Dict[str, Any]]:
+    def recent_episodes(self, limit: int = 12, as_of_tx: Optional[float] = None,
+                        user_id: Optional[str] = None) -> List[Dict[str, Any]]:
+        clauses: List[str] = []
+        params: List[Any] = []
         if as_of_tx is not None:
-            rows = self.conn.execute(
-                "SELECT * FROM episodes WHERE tx <= ? ORDER BY tx DESC LIMIT ?", (as_of_tx, limit)
-            )
-        else:
-            rows = self.conn.execute("SELECT * FROM episodes ORDER BY tx DESC LIMIT ?", (limit,))
+            clauses.append("tx <= ?")
+            params.append(as_of_tx)
+        if user_id is not None:
+            clauses.append("user_id = ?")
+            params.append(user_id)
+        where = (" WHERE " + " AND ".join(clauses)) if clauses else ""
+        params.append(limit)
+        rows = self.conn.execute(f"SELECT * FROM episodes{where} ORDER BY tx DESC LIMIT ?", params)
         out = []
         for r in rows:
             out.append({
@@ -1062,16 +1101,43 @@ class BitemporalHypergraph:
             })
         return out
 
-    def all_episodes(self, as_of_tx: Optional[float] = None, limit: int = 100000) -> List[Dict[str, Any]]:
-        """Every episode (oldest first) with the fields the compiler's relevance lane needs."""
+    def all_episodes(self, as_of_tx: Optional[float] = None, limit: int = 100000,
+                     user_id: Optional[str] = None) -> List[Dict[str, Any]]:
+        """Every episode (oldest first) with the fields the compiler's relevance lane needs.
+
+        ``user_id`` optionally restricts the slice to one owner (the ownership
+        key enforced across storage, retrieval and cleanup); ``None`` reads all
+        owners, preserving the single-tenant default.
+        """
         cols = "turn_id, tx, valid_time, speaker, act, text"
+        clauses: List[str] = []
+        params: List[Any] = []
         if as_of_tx is not None:
-            rows = self.conn.execute(
-                f"SELECT {cols} FROM episodes WHERE tx <= ? ORDER BY tx ASC, rowid ASC LIMIT ?", (as_of_tx, limit))
-        else:
-            rows = self.conn.execute(f"SELECT {cols} FROM episodes ORDER BY tx ASC, rowid ASC LIMIT ?", (limit,))
+            clauses.append("tx <= ?")
+            params.append(as_of_tx)
+        if user_id is not None:
+            clauses.append("user_id = ?")
+            params.append(user_id)
+        where = (" WHERE " + " AND ".join(clauses)) if clauses else ""
+        params.append(limit)
+        rows = self.conn.execute(
+            f"SELECT {cols} FROM episodes{where} ORDER BY tx ASC, rowid ASC LIMIT ?", params)
         return [{"turn_id": r["turn_id"], "tx": r["tx"], "valid_time": r["valid_time"],
                  "speaker": r["speaker"], "act": r["act"], "text": r["text"]} for r in rows]
+
+    def purge_user(self, user_id: str) -> Dict[str, int]:
+        """Delete every raw artifact owned by ``user_id`` (cleanup path).
+
+        Scoped owner cleanup: removes the raw vault rows and the episode log
+        for one ``user_id`` without touching other owners' data. Derived graph
+        rows (entities / propositions) are shared within a session DB and are
+        left in place -- whole-session isolation is achieved by deleting the DB
+        (see :class:`SessionRegistry.reset`).
+        """
+        with self.conn:
+            raw = self.conn.execute("DELETE FROM raw_vault WHERE user_id=?", (user_id,)).rowcount
+            eps = self.conn.execute("DELETE FROM episodes WHERE user_id=?", (user_id,)).rowcount
+        return {"raw_vault": int(raw or 0), "episodes": int(eps or 0)}
 
     # -- maintenance -------------------------------------------------------- #
     def checkpoint(self) -> None:

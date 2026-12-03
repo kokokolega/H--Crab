@@ -11,6 +11,11 @@ Examples (from the repo root)::
     # the harder LongMemEval split (downloads on first use)
     python -m benchmarks.run_benchmark --dataset longmemeval_s --limit 100 --reader llm --judge llm
 
+    # tiny offline golden slice (Hinglish/spanish, knowledge-update, temporal,
+    # abstention) with the long-context baseline and a priced cost column
+    python -m benchmarks.run_benchmark --dataset golden --systems hcrab,bm25,recency,longcontext \
+        --price-per-1m-tokens 0.15 --reader llm --judge llm
+
 Outputs (``--out``): ``records.jsonl`` (one line per system x question, written
 incrementally), ``report.json`` and ``report.md``. ``--rescore`` rebuilds the
 reports from an existing ``records.jsonl`` without re-running anything.
@@ -197,12 +202,19 @@ def run(args: argparse.Namespace) -> int:
         warnings.append("deterministic judge (F1 >= 0.5): no semantic equivalence, paraphrases count as wrong.")
     if args.dataset == "longmemeval_oracle":
         warnings.append("longmemeval_oracle contains only evidence sessions (no haystack): it does not test retrieval. Use longmemeval_s.")
+    if args.dataset == "golden":
+        warnings.append("golden: tiny hand-authored starter slice (Hinglish/spanish, knowledge-update, temporal, "
+                        "abstention). A regression smoke signal, not a leaderboard number.")
+    if "longcontext" in systems:
+        warnings.append("longcontext: deliberately ignores the shared token budget (whole history unless "
+                        "--long-context-cap is set); its avg context tokens (and reader bill) are the point, not a bug.")
 
     meta: Dict[str, Any] = {
         "dataset": args.dataset, "n_questions": n_q, "n_conversations": len(convs), "seed": args.seed,
         "budget": args.budget, "reader": reader.name if reader else "none (retrieval-only)",
         "judge": judge.name if judge else "none (retrieval-only)", "systems": systems,
         "warnings": warnings, "ingest": {}, "errors": 0,
+        "price_per_1m_tokens": args.price_per_1m_tokens,
         "episode_ratio": args.episode_ratio if args.episode_ratio is not None else "default",
         "episode_dense_weight": args.episode_dense_weight if args.episode_dense_weight is not None else "default",
     }
@@ -211,8 +223,12 @@ def run(args: argparse.Namespace) -> int:
     t_start = time.time()
     with rec_path.open("w", encoding="utf-8") as fh:
         for system in systems:
-            adapter = build_adapter(system, max_context_tokens=args.budget,
-                                    **({"transport": args.transport} if system == "hcrab" else {}))
+            extra: Dict[str, Any] = {}
+            if system == "hcrab":
+                extra["transport"] = args.transport
+            if system == "longcontext":
+                extra["cap_tokens"] = args.long_context_cap
+            adapter = build_adapter(system, max_context_tokens=args.budget, **extra)
             if not adapter.available():
                 print(f"[skip] {system}: {adapter.unavailable_reason()}")
                 continue
@@ -319,8 +335,9 @@ def run(args: argparse.Namespace) -> int:
 def main(argv: Optional[List[str]] = None) -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--dataset", default="locomo",
-                    help="locomo | longmemeval_oracle | longmemeval_s | longmemeval_m")
-    ap.add_argument("--systems", default="hcrab,bm25,recency", help="comma list: " + ",".join(sorted(REGISTRY)))
+                    help="locomo | longmemeval_oracle | longmemeval_s | longmemeval_m | golden")
+    ap.add_argument("--systems", default="hcrab,bm25,recency",
+                    help="comma list: " + ",".join(sorted(REGISTRY)))
     ap.add_argument("--limit", type=int, default=40, help="total questions (ignored with --full)")
     ap.add_argument("--full", action="store_true", help="every question")
     ap.add_argument("--max-convs", type=int, default=0,
@@ -331,6 +348,10 @@ def main(argv: Optional[List[str]] = None) -> int:
                     help="H-CRAB ablation: budget share for query-relevant raw turns (default 0.6; 1.0 = turns only)")
     ap.add_argument("--episode-dense-weight", type=float, default=None,
                     help="H-CRAB ablation: weight of the dense ranking in the episode lane (0 = BM25 only, default 1)")
+    ap.add_argument("--long-context-cap", type=int, default=0,
+                    help="longcontext baseline: token cap on the stuffed history (0 = whole history, no cap)")
+    ap.add_argument("--price-per-1m-tokens", type=float, default=0.0,
+                    help="USD per 1M external tokens, to fill the USD / 1000 turns cost column (0 = tokens only)")
     ap.add_argument("--retrieval-only", action="store_true",
                     help="no reader/judge/API key: measure only whether the evidence reached the context")
     ap.add_argument("--reader", choices=["auto", "extractive", "llm"], default="auto")

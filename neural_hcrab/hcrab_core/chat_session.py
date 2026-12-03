@@ -200,14 +200,16 @@ class NeuralHCrabSession:
 
     # ------------------------------------------------------------------ #
     def record_turn(self, user_message: str, assistant_reply: Optional[str] = None,
-                    *, speaker: str = "user", valid_time: Optional[float] = None) -> Dict[str, Any]:
+                    *, speaker: str = "user", valid_time: Optional[float] = None,
+                    user_id: Optional[str] = None) -> Dict[str, Any]:
         """Persist a full turn.
 
         The user message is ingested with ``role="user"`` and therefore updates
         the belief graph. The assistant reply is ingested with
         ``role="assistant"``, which the engine treats as a strictly *read-only*
         episodic log -- it can never overwrite, supersede or contradict a
-        user-stated fact.
+        user-stated fact. Both roles are, however, retained verbatim in the
+        lossless raw vault.
 
         ``speaker`` names the person who uttered the turn and ``valid_time`` is
         the epoch-second *world* time the turn happened (e.g. the dataset session
@@ -215,15 +217,21 @@ class NeuralHCrabSession:
         conversation keeps its real speakers and event times rather than the
         ingest wall-clock -- which is what lets temporal and multi-hop questions
         resolve against the graph and the episodic lane.
+
+        ``user_id`` is the ownership key enforced across storage, retrieval and
+        cleanup; it defaults to ``"default"`` so single-tenant callers are
+        unaffected.
         """
         with self._lock:
             user_result = self.engine.ingest_turn(
-                user_message or "", speaker=speaker or "user", role="user", valid_time=valid_time
+                user_message or "", speaker=speaker or "user", role="user",
+                valid_time=valid_time, user_id=user_id,
             )
             assistant_result = None
             if assistant_reply:
                 assistant_result = self.engine.ingest_turn(
-                    assistant_reply, speaker="assistant", role="assistant", valid_time=valid_time
+                    assistant_reply, speaker="assistant", role="assistant",
+                    valid_time=valid_time, user_id=user_id,
                 )
             self._check_invariants(context_tokens=0)
             user_trace_ledger = dict((user_result.trace or {}).get("token_ledger", {}) or {})
@@ -236,6 +244,16 @@ class NeuralHCrabSession:
             }
 
     # ------------------------------------------------------------------ #
+    def raw_turns(self, *, user_id: Optional[str] = None,
+                  turn_ids: Optional[List[str]] = None,
+                  session: Optional[str] = None,
+                  limit: Optional[int] = None) -> List[Dict[str, Any]]:
+        """Read turns verbatim from the lossless raw vault (owner-scoped)."""
+        with self._lock:
+            return self.engine.raw_vault.fetch(
+                user_id=user_id, turn_ids=turn_ids, session=session, limit=limit
+            )
+
     def close(self) -> None:
         with self._lock:
             if self._closed:

@@ -29,11 +29,20 @@ def _recency(**kw: Any) -> MemoryAdapter:
     return RecencyAdapter(**kw)
 
 
+def _longcontext(**kw: Any) -> MemoryAdapter:
+    from .baselines import LongContextAdapter
+
+    kw.pop("transport", None)
+    kw.pop("base_url", None)
+    return LongContextAdapter(**kw)
+
+
 #: system name -> factory(**kwargs). Add Mem0 / Zep adapters here.
 REGISTRY: Dict[str, Callable[..., MemoryAdapter]] = {
     "hcrab": _hcrab,
     "bm25": _bm25,
     "recency": _recency,
+    "longcontext": _longcontext,
 }
 
 

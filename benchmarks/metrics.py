@@ -24,6 +24,50 @@ def _mean(xs: Sequence[float]) -> float:
     return float(sum(xs) / len(xs)) if xs else 0.0
 
 
+#: Reference price (USD per 1,000,000 *external* LLM tokens) used to turn the
+#: token accounting into an approximate dollar cost. Only meaningful for systems
+#: that actually spend external tokens (H-CRAB spends 0). Overridable per run.
+DEFAULT_PRICE_PER_1M_TOKENS = 0.0
+
+
+def cost_per_1000_turns(
+    *, turns: int, external_llm_tokens: int, price_per_1m_tokens: float = DEFAULT_PRICE_PER_1M_TOKENS
+) -> Dict[str, float]:
+    """External token/`USD` cost of **ingesting** 1000 turns.
+
+    H-CRAB's headline claim is cost efficiency: it spends **0 external tokens**
+    to ingest a turn, so its ``tokens_per_1000_turns`` is ``0``. A
+    token-spending system (an LLM-compiler memory, a long-context stuffer that
+    re-reads history) scales with the corpus. ``usd_per_1000_turns`` is that
+    token count priced at ``price_per_1m_tokens`` (default 0 -> report tokens
+    only; supply a price for a dollar figure).
+    """
+    n_turns = max(0, int(turns))
+    tokens = max(0, int(external_llm_tokens))
+    tokens_per_1k = (tokens * 1000.0 / n_turns) if n_turns else 0.0
+    usd_per_1k = tokens_per_1k / 1_000_000.0 * float(price_per_1m_tokens)
+    return {
+        "turns": n_turns,
+        "external_llm_tokens": tokens,
+        "tokens_per_1000_turns": round(tokens_per_1k, 3),
+        "usd_per_1000_turns": round(usd_per_1k, 6),
+    }
+
+
+def report_cost(meta: Dict[str, Any]) -> Dict[str, Dict[str, Any]]:
+    """Per-system ingest cost, derived from ``meta['ingest']`` (rescore-safe)."""
+    price = float(meta.get("price_per_1m_tokens") or 0.0)
+    out: Dict[str, Dict[str, Any]] = {}
+    for system, st in (meta.get("ingest") or {}).items():
+        out[system] = cost_per_1000_turns(
+            turns=int(st.get("turns", 0)),
+            external_llm_tokens=int(st.get("external_llm_tokens", 0)),
+            price_per_1m_tokens=price,
+        )
+    return out
+
+
+
 def bootstrap_ci(values: Sequence[float], *, n_boot: int = 1000, seed: int = 0,
                  alpha: float = 0.05) -> Tuple[float, float]:
     """Percentile bootstrap CI of the mean (deterministic for a given seed)."""
@@ -189,7 +233,7 @@ def build_report(records_by_system: Dict[str, List[Dict[str, Any]]], meta: Dict[
                 pd = paired_diff(records_by_system[x], records_by_system[y], metric=metric)
                 if pd is not None:
                     paired[f"{metric}: {x} - {y}"] = pd
-    return {"meta": meta, "systems": systems, "paired": paired}
+    return {"meta": meta, "systems": systems, "paired": paired, "cost": report_cost(meta)}
 
 
 def _pct(x: Optional[float]) -> str:
@@ -247,8 +291,25 @@ def render_markdown(report: Dict[str, Any]) -> str:
     out += ["", "## Tokens", "", "| system | reader tokens | judge tokens | engine LLM tokens (query) |", "|---|---|---|---|"]
     for name, s in systems.items():
         out.append(f"| {name} | {s['reader_tokens_total']} | {s['judge_tokens_total']} | {s['engine_llm_tokens_query']} |")
+    price = meta.get("price_per_1m_tokens")
+    cost = report.get("cost") or {}
+    if cost:
+        out += ["", "## Cost (ingest)", "",
+                "| system | turns ingested | external LLM tokens | tokens / 1000 turns | USD / 1000 turns |",
+                "|---|---|---|---|---|"]
+        for name in systems:
+            c = cost.get(name)
+            if not c:
+                continue
+            usd = f"${c['usd_per_1000_turns']:.4f}" if price else "n/a"
+            out.append(f"| {name} | {c['turns']} | {c['external_llm_tokens']} | "
+                       f"{c['tokens_per_1000_turns']:.1f} | {usd} |")
+        if not price:
+            out += ["", "> The USD column needs `--price-per-1m-tokens` (USD per 1M tokens); token columns are exact."]
     out.append("")
     return "\n".join(out)
 
 
-__all__ = ["bootstrap_ci", "evidence_texts", "evidence_hits", "answer_recall", "summarize", "paired_diff", "build_report", "render_markdown"]
+__all__ = ["bootstrap_ci", "evidence_texts", "evidence_hits", "answer_recall", "summarize", "paired_diff",
+           "build_report", "render_markdown", "cost_per_1000_turns", "report_cost",
+           "DEFAULT_PRICE_PER_1M_TOKENS"]

@@ -1,13 +1,17 @@
 """Naive baselines every memory system must beat to justify its complexity.
 
-* :class:`BM25Adapter`    -- classic lexical top-k over raw turns, packed into the
+* :class:`BM25Adapter`        -- classic lexical top-k over raw turns, packed into the
   same token budget H-CRAB gets. Zero dependencies, zero LLM tokens.
-* :class:`RecencyAdapter` -- the most recent turns that fit the budget (what a
+* :class:`RecencyAdapter`     -- the most recent turns that fit the budget (what a
   plain chat app does with a truncated context window).
+* :class:`LongContextAdapter` -- the "stuff the whole history into the model"
+  baseline: every ingested turn, no retrieval and (by default) no token budget.
+  It exists to price the alternative to a memory layer -- its context (and thus
+  the reader's prompt cost) grows with the corpus.
 
-Both render ``- turn <id> (<date>) <speaker>: "<text>"`` lines, the exact shape
-the stub :class:`~benchmarks.readers.ExtractiveReader` parses, so all systems
-share one reader and one judge.
+All three render ``- turn <id> (<date>) <speaker>: "<text>"`` lines, the exact
+shape the stub :class:`~benchmarks.readers.ExtractiveReader` parses, so all
+systems share one reader and one judge.
 """
 
 from __future__ import annotations
@@ -16,7 +20,7 @@ import math
 import re
 import time
 from collections import Counter
-from typing import Dict, List, Tuple
+from typing import Dict, List, Optional, Tuple
 
 from ..datasets.schema import Turn
 from .base import MemoryAdapter, QueryResult
@@ -55,15 +59,21 @@ class _TurnStore(MemoryAdapter):
         text = (t.text or "").replace("\n", " ").replace('"', "'")
         return f'- turn {t.dia_id or t.session_id} ({when}) {t.speaker or t.role}: "{text}"'
 
-    def _pack(self, ordered: List[int]) -> Tuple[str, int]:
+    def _pack(self, ordered: List[int], budget: Optional[int] = None) -> Tuple[str, int]:
         """Greedily take turn indices (in priority order) within the budget, then
-        render chronologically."""
-        budget = self.max_context_tokens - _est_tokens(self.HEADER) - 8
+        render chronologically.
+
+        ``budget`` overrides ``self.max_context_tokens`` (``None`` keeps the
+        default); a non-positive budget means "no limit" (used by the
+        long-context baseline to include the whole history).
+        """
+        limit = self.max_context_tokens if budget is None else int(budget)
+        cap = None if limit <= 0 else limit - _est_tokens(self.HEADER) - 8
         chosen: List[int] = []
         used = 0
         for i in ordered:
             cost = _est_tokens(self._line(self._turns[i])) + 1
-            if used + cost > budget:
+            if cap is not None and used + cost > cap:
                 continue
             chosen.append(i)
             used += cost
@@ -128,4 +138,31 @@ class RecencyAdapter(_TurnStore):
                            latency_ms=(time.perf_counter() - t0) * 1000.0)
 
 
-__all__ = ["BM25Adapter", "RecencyAdapter"]
+class LongContextAdapter(_TurnStore):
+    """The "no memory, just a long context window" baseline.
+
+    Every ingested turn is placed in the prompt in chronological order -- no
+    retrieval, no ranking and, by default, **no token budget**. ``cap_tokens``
+    optionally bounds it (a realistic long-context window); ``0`` (the default)
+    means "the whole history". This is the honest cost baseline a memory layer
+    must justify itself against: its context, and the reader's prompt bill, grow
+    linearly with the conversation.
+    """
+
+    name = "longcontext"
+    HEADER = "### MEMORY (long-context baseline: full history)"
+
+    def __init__(self, *, max_context_tokens: int = 1500, cap_tokens: int = 0) -> None:
+        super().__init__(max_context_tokens=max_context_tokens)
+        self.cap_tokens = int(cap_tokens)
+
+    def query(self, question: str) -> QueryResult:
+        t0 = time.perf_counter()
+        # chronological order; a non-positive cap_tokens means "no limit".
+        ordered = list(range(len(self._turns)))
+        memory, used = self._pack(ordered, budget=self.cap_tokens)
+        return QueryResult(memory=memory, context_tokens=_est_tokens(memory), memory_tokens=used,
+                           latency_ms=(time.perf_counter() - t0) * 1000.0)
+
+
+__all__ = ["BM25Adapter", "RecencyAdapter", "LongContextAdapter"]

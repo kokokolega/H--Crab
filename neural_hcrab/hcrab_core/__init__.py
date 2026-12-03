@@ -15,6 +15,7 @@ from .perception import (
     PerceptionPipeline,
     get_embedding_backend,
 )
+from .raw_vault import DEFAULT_USER_ID, RawVault, normalize_user_id
 from .schemas import (
     ACTS,
     NLI_STATES,
@@ -37,6 +38,9 @@ __all__ = [
     "HashedNgramBackend",
     "PerceptionPipeline",
     "get_embedding_backend",
+    "RawVault",
+    "normalize_user_id",
+    "DEFAULT_USER_ID",
     "ACTS",
     "NLI_STATES",
     "ContextPacket",

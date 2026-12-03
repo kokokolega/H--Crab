@@ -35,6 +35,7 @@ from ..omni.df_prior import DfPrior
 from ..omni.verifier import ClaimVerifier
 from .compiler import ContextCompiler, episode_embed_text
 from .hypergraph import BitemporalHypergraph, EntityResolver, NLIStateMachine, Verdict
+from .raw_vault import RawVault, normalize_user_id
 from .perception import (
     CognitiveActHead,
     EmbeddingBackend,
@@ -83,6 +84,9 @@ class NeuralHCrabEngine:
         self.settings.apply_backend_profile(self.backend.name)
 
         self.store = BitemporalHypergraph(self.settings)
+        # Lossless raw vault: append-only, user-scoped log that keeps every
+        # ingested turn verbatim, independent of the lossy derived graph.
+        self.raw_vault = RawVault(self.store)
         self.act_head = CognitiveActHead.load(self.settings, self.backend.dim)
         self.pipeline = PerceptionPipeline(self.settings, backend=self.backend, act_head=self.act_head)
         self.compiler = ContextCompiler(self.settings, self.store, self.backend)
@@ -357,14 +361,26 @@ class NeuralHCrabEngine:
         turn_id: Optional[str] = None,
         structured_hints: Optional[Dict[str, Any]] = None,
         session: str = "",
+        user_id: Optional[str] = None,
     ) -> TurnResult:
         t0 = time.perf_counter()
         hints = dict(structured_hints or {})
         tx = self._next_tx()
         valid = float(valid_time) if valid_time is not None else tx
         tid = turn_id or new_turn_id(f"{speaker}:{tx}")
+        uid = normalize_user_id(user_id)
         df_lookup = self.store.df_lookup
         docs = self.store.doc_count()
+
+        # Lossless raw vault (ownership-enforced): append the turn verbatim
+        # *before* any lossy graph work and *before* the read-only early-return
+        # below, so user **and** assistant/system turns are retained even when
+        # the graph rejects every proposition they contained.
+        self.raw_vault.append(
+            user_id=uid, turn_id=tid, role=role, speaker=speaker, text=text,
+            valid_time=valid, tx=tx, session=session,
+            meta={"structured_hints": hints} if hints else None,
+        )
 
         perception = self.pipeline.ingest(
             text,
@@ -587,6 +603,7 @@ class NeuralHCrabEngine:
             tid, tx, valid, speaker, act, text,
             [e.to_dict() for e in perception.entities],
             [p.to_dict() for p in kept_props],
+            user_id=uid,
         )
         # dense lane: one passage embedding per episode (the compiler backfills any
         # that are missing, e.g. DBs written before this column existed)
