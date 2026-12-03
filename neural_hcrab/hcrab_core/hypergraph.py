@@ -297,6 +297,12 @@ CREATE TABLE IF NOT EXISTS episodes(
 );
 CREATE INDEX IF NOT EXISTS idx_episodes_tx ON episodes(tx);
 
+CREATE TABLE IF NOT EXISTS episode_vectors(
+    turn_id TEXT PRIMARY KEY,
+    dim     INTEGER,
+    vec     BLOB
+);
+
 CREATE TABLE IF NOT EXISTS doc_freq(term TEXT PRIMARY KEY, df INTEGER);
 
 CREATE TABLE IF NOT EXISTS request_traces(
@@ -1014,6 +1020,30 @@ class BitemporalHypergraph:
                 "VALUES(?,?,?,?,?,?,?,?)",
                 (turn_id, tx, valid_time, speaker, act, text, json.dumps(entities), json.dumps(props)),
             )
+
+    def put_episode_vectors(self, items: Sequence[Tuple[str, Sequence[float]]]) -> None:
+        """Persist passage embeddings (float32) for episodes; replaces on conflict."""
+        import array
+
+        rows = []
+        for tid, vec in items:
+            if vec:
+                rows.append((tid, len(vec), array.array("f", [float(x) for x in vec]).tobytes()))
+        if rows:
+            with self.conn:
+                self.conn.executemany(
+                    "INSERT OR REPLACE INTO episode_vectors(turn_id, dim, vec) VALUES(?,?,?)", rows)
+
+    def get_episode_vectors(self, dim: int) -> Dict[str, List[float]]:
+        """All stored vectors of dimension ``dim`` (other dims belong to a previous backend)."""
+        import array
+
+        out: Dict[str, List[float]] = {}
+        for r in self.conn.execute("SELECT turn_id, vec FROM episode_vectors WHERE dim = ?", (dim,)):
+            a = array.array("f")
+            a.frombytes(r["vec"])
+            out[r["turn_id"]] = list(a)
+        return out
 
     def recent_episodes(self, limit: int = 12, as_of_tx: Optional[float] = None) -> List[Dict[str, Any]]:
         if as_of_tx is not None:

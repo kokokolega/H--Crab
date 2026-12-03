@@ -33,7 +33,7 @@ from ..omni.graph_hygiene import (
 )
 from ..omni.df_prior import DfPrior
 from ..omni.verifier import ClaimVerifier
-from .compiler import ContextCompiler
+from .compiler import ContextCompiler, episode_embed_text
 from .hypergraph import BitemporalHypergraph, EntityResolver, NLIStateMachine, Verdict
 from .perception import (
     CognitiveActHead,
@@ -588,6 +588,14 @@ class NeuralHCrabEngine:
             [e.to_dict() for e in perception.entities],
             [p.to_dict() for p in kept_props],
         )
+        # dense lane: one passage embedding per episode (the compiler backfills any
+        # that are missing, e.g. DBs written before this column existed)
+        if self.settings.context_episode_dense_weight > 0 and (text or "").strip():
+            try:
+                self.store.put_episode_vectors(
+                    [(tid, self.backend.encode_one(episode_embed_text(speaker, text), mode="passage"))])
+            except Exception:  # an embedding hiccup must never fail an ingest
+                pass
         result.propositions = kept_props
         result.latency_ms = (time.perf_counter() - t0) * 1000.0
         result.llm_tokens = self.token_ledger

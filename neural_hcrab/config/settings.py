@@ -150,6 +150,13 @@ class Settings:
     # dialogue can never crowd out the verbatim turn that holds the answer; any part
     # not used is returned to zones A/B/C.
     context_episode_ratio: float = 0.60
+    # Dense lane for episodes: each turn gets a passage embedding at ingest and the
+    # relevance lane fuses BM25 and dense rankings with reciprocal-rank fusion (RRF).
+    # Lexical match alone misses paraphrase/morphology ("adopting dogs" vs "adopted a
+    # dog"). Weight 0 disables the dense signal (exactly the BM25-only lane).
+    context_episode_dense_weight: float = 0.0
+    context_episode_rrf_k: int = 60
+    context_episode_dense_topn: int = 50
     context_min_items_per_zone: int = 1
     # Minimum content-token overlap (Jaccard) between a query and a proposition
     # for the proposition to enter ZONE A. Keeps focused queries free of

@@ -55,6 +55,12 @@ class _Item:
     payload: Dict[str, Any] = field(default_factory=dict)
 
 
+def episode_embed_text(speaker: Optional[str], text: str) -> str:
+    """Text embedded for an episode (speaker name kept: queries often name the speaker)."""
+    t = (text or "").replace("\n", " ").strip()[:512]
+    return f"{speaker}: {t}" if speaker else t
+
+
 def _fmt_day(ts: Optional[float]) -> str:
     """Natural-language date ("8 May 2023"); portable (no ``%-d``, which Windows lacks)."""
     if ts is None:
@@ -105,6 +111,9 @@ class ContextCompiler:
         # BM25 index over episodes, rebuilt only when the episode log changes.
         self._ep_sig: Optional[tuple] = None
         self._ep_index: Dict[str, Any] = {}
+        # dense side: stacked passage vectors, rebuilt when the log or backend changes
+        self._ep_vec_sig: Optional[tuple] = None
+        self._ep_vec: Any = None
 
     # ---------------------------------------------------------------- #
     def _is_functional(self, surface: str) -> bool:
@@ -132,15 +141,52 @@ class ContextCompiler:
     # ---------------------------------------------------------------- #
     _EP_WORD = re.compile(r"[^\W_]+", re.UNICODE)
 
-    def _relevant_episodes(self, query: str, as_of_tx: Optional[float], k: int,
-                           recent_k: int) -> List[Dict[str, Any]]:
-        """Top-``k`` episodes by BM25 against ``query`` plus the ``recent_k`` newest.
+    def _episode_dense_scores(self, eps: List[Dict[str, Any]], q_emb: Sequence[float]) -> Optional[List[float]]:
+        """Cosine of the query against every episode's passage vector (backfilling gaps)."""
+        dim = len(q_emb)
+        if not dim or not any(q_emb):
+            return None
+        sig = (len(eps), eps[-1]["turn_id"], dim)
+        if sig != self._ep_vec_sig:
+            have = self.store.get_episode_vectors(dim)
+            missing = [e for e in eps if e["turn_id"] not in have]
+            for a in range(0, len(missing), 64):  # DBs written before the dense lane existed
+                chunk = missing[a:a + 64]
+                vecs = self.backend.encode([episode_embed_text(e["speaker"], e["text"]) for e in chunk],
+                                           mode="passage")
+                self.store.put_episode_vectors([(e["turn_id"], v) for e, v in zip(chunk, vecs)])
+                have.update({e["turn_id"]: v for e, v in zip(chunk, vecs)})
+            rows = [have.get(e["turn_id"]) or [0.0] * dim for e in eps]
+            try:
+                import numpy as np
 
-        Facts extracted into the graph are lossy on casual dialogue; the raw turn
-        is the ground truth a reader can still answer from, so the episodic zone
-        must be *query-aware*, not merely recent. Language-agnostic (Unicode word
-        tokens, corpus-local IDF), no word lists. Each returned dict carries
-        ``score`` in ``[0, 1]`` (max-normalised BM25, 0 for recency-only picks).
+                m = np.asarray(rows, dtype="float32")
+                m /= np.maximum(np.linalg.norm(m, axis=1, keepdims=True), 1e-9)
+                self._ep_vec = m
+            except ImportError:  # pure-python fallback (slower, same result)
+                self._ep_vec = [[x / (math.sqrt(sum(y * y for y in r)) or 1.0) for x in r] for r in rows]
+            self._ep_vec_sig = sig
+        qn = math.sqrt(sum(x * x for x in q_emb)) or 1.0
+        try:
+            import numpy as np
+
+            if isinstance(self._ep_vec, np.ndarray):
+                return (self._ep_vec @ (np.asarray(q_emb, dtype="float32") / qn)).tolist()
+        except ImportError:
+            pass
+        return [sum(a * b for a, b in zip(r, q_emb)) / qn for r in self._ep_vec]
+
+    def _relevant_episodes(self, query: str, as_of_tx: Optional[float], k: int, recent_k: int,
+                           q_emb: Optional[Sequence[float]] = None) -> List[Dict[str, Any]]:
+        """Top-``k`` episodes for ``query`` (BM25 + dense, RRF-fused) plus the ``recent_k`` newest.
+
+        Facts extracted into the graph are lossy on casual dialogue; the raw turn is the
+        ground truth a reader can still answer from, so the episodic zone must be
+        *query-aware*, not merely recent. BM25 (Unicode tokens, corpus-local IDF, no word
+        lists) catches exact terms; the dense ranking catches paraphrase and morphology
+        BM25 cannot. Fused with reciprocal-rank fusion, so no score calibration across
+        the two scales is needed. Each dict carries ``score`` in ``[0, 1]`` (max-normalised
+        fused score; 0 for recency-only picks).
         """
         eps = self.store.all_episodes(as_of_tx)
         if not eps:
@@ -159,7 +205,7 @@ class ContextCompiler:
         n, avg = len(eps), max(float(ix["avg"]), 1e-9)
         q = set(self._EP_WORD.findall((query or "").lower()))
         k1, b = 1.5, 0.75
-        scored: List[Tuple[float, int]] = []
+        bm25: List[Tuple[float, int]] = []
         for i, d in enumerate(ix["docs"]):
             sc = 0.0
             for w in q:
@@ -170,11 +216,22 @@ class ContextCompiler:
                 sc += math.log(1.0 + (n - dfw + 0.5) / (dfw + 0.5)) * f * (k1 + 1) / (
                     f + k1 * (1 - b + b * ix["lens"][i] / avg))
             if sc > 0:
-                scored.append((sc, i))
-        scored.sort(key=lambda x: (-x[0], -x[1]))
-        top = scored[: max(0, k)]
-        best = top[0][0] if top else 1.0
-        chosen: Dict[int, float] = {i: sc / best for sc, i in top}
+                bm25.append((sc, i))
+        bm25.sort(key=lambda x: (-x[0], -x[1]))
+
+        s = self.settings
+        rrf_k = max(1, int(getattr(s, "context_episode_rrf_k", 60)))
+        dense_w = float(getattr(s, "context_episode_dense_weight", 0.0))
+        fused: Dict[int, float] = {i: 1.0 / (rrf_k + r) for r, (_sc, i) in enumerate(bm25, 1)}
+        if dense_w > 0 and q_emb is not None:
+            sims = self._episode_dense_scores(eps, q_emb)
+            if sims is not None:
+                top = sorted(range(n), key=lambda i: (-sims[i], -i))[: int(getattr(s, "context_episode_dense_topn", 50))]
+                for r, i in enumerate(top, 1):
+                    fused[i] = fused.get(i, 0.0) + dense_w / (rrf_k + r)
+        ranked = sorted(fused.items(), key=lambda kv: (-kv[1], -kv[0]))[: max(0, k)]
+        best = ranked[0][1] if ranked else 1.0
+        chosen: Dict[int, float] = {i: sc / best for i, sc in ranked}
         for i in range(max(0, n - recent_k), n):
             chosen.setdefault(i, 0.0)
         out = []
@@ -248,7 +305,7 @@ class ContextCompiler:
         ep_used = 0
         ep_budget = int(budget * float(getattr(s, "context_episode_ratio", 0.0))) if query.strip() else 0
         if ep_budget > 0:
-            hits = [e for e in self._relevant_episodes(query, as_of_tx, k=24, recent_k=0) if e["score"] > 0]
+            hits = [e for e in self._relevant_episodes(query, as_of_tx, k=24, recent_k=0, q_emb=q_emb) if e["score"] > 0]
             hits.sort(key=lambda e: -e["score"])
             for ep in hits:
                 line = self._episode_line(ep)

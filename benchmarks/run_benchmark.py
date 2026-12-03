@@ -151,6 +151,10 @@ def run(args: argparse.Namespace) -> int:
     args.out = str(out)
     rec_path = out / "records.jsonl"
     set_rate_limit(args.rpm)
+    if args.episode_dense_weight is not None:
+        from neural_hcrab.config.settings import get_settings
+
+        get_settings().context_episode_dense_weight = float(args.episode_dense_weight)
     if args.episode_ratio is not None:
         # H-CRAB ablation: share of the budget reserved for query-relevant raw turns.
         from neural_hcrab.config.settings import get_settings
@@ -200,6 +204,7 @@ def run(args: argparse.Namespace) -> int:
         "judge": judge.name if judge else "none (retrieval-only)", "systems": systems,
         "warnings": warnings, "ingest": {}, "errors": 0,
         "episode_ratio": args.episode_ratio if args.episode_ratio is not None else "default",
+        "episode_dense_weight": args.episode_dense_weight if args.episode_dense_weight is not None else "default",
     }
 
     records: List[Dict[str, Any]] = []
@@ -324,6 +329,8 @@ def main(argv: Optional[List[str]] = None) -> int:
     ap.add_argument("--budget", type=int, default=1500, help="context token budget given to every system")
     ap.add_argument("--episode-ratio", type=float, default=None,
                     help="H-CRAB ablation: budget share for query-relevant raw turns (default 0.6; 1.0 = turns only)")
+    ap.add_argument("--episode-dense-weight", type=float, default=None,
+                    help="H-CRAB ablation: weight of the dense ranking in the episode lane (0 = BM25 only, default 1)")
     ap.add_argument("--retrieval-only", action="store_true",
                     help="no reader/judge/API key: measure only whether the evidence reached the context")
     ap.add_argument("--reader", choices=["auto", "extractive", "llm"], default="auto")
