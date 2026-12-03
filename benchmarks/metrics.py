@@ -58,11 +58,47 @@ def answer_recall(gold: str, memory: str) -> Tuple[bool, float]:
     return (g in m), float(recall)
 
 
+def evidence_texts(conv: Any, question: Any) -> List[str]:
+    """Texts of the turns that hold the answer (LoCoMo dia_ids; LongMemEval has_answer turns)."""
+    ev = set(getattr(question, "evidence", None) or [])
+    if not ev:
+        return []
+    out: List[str] = []
+    for sess in conv.sessions:
+        sid = getattr(sess, "session_id", "")
+        for t in sess.turns:
+            if (t.dia_id and t.dia_id in ev) or (getattr(t, "has_answer", False) and (t.session_id in ev or sid in ev)):
+                if t.text:
+                    out.append(t.text)
+    return out
+
+
+def evidence_hits(texts: Sequence[str], memory: str) -> Tuple[int, int]:
+    """``(hit, total)``: how many evidence turns appear *verbatim* in the memory.
+
+    Long turns may be truncated by a system, so a 100-char prefix also counts. A fact
+    stored only as a paraphrase (a graph proposition) is a miss by design -- this
+    measures whether the *source text* reached the reader.
+    """
+    m = normalize_answer(memory)
+    hit = total = 0
+    for t in texts:
+        n = normalize_answer(t)
+        if not n:
+            continue
+        total += 1
+        if n in m or (len(n) > 120 and n[:100].rstrip() in m):
+            hit += 1
+    return hit, total
+
+
 def summarize(records: List[Dict[str, Any]]) -> Dict[str, Any]:
     """Aggregate one system's records."""
     n = len(records)
-    correct = [1.0 if r.get("correct") else 0.0 for r in records]
+    scored = [r for r in records if "correct" in r]   # retrieval-only runs have no verdicts
+    correct = [1.0 if r.get("correct") else 0.0 for r in scored]
     lo, hi = bootstrap_ci(correct)
+    with_ev = [r for r in records if r.get("evidence_n")]
     by_cat: Dict[str, Dict[str, Any]] = {}
     groups: Dict[str, List[Dict[str, Any]]] = defaultdict(list)
     for r in records:
@@ -70,10 +106,15 @@ def summarize(records: List[Dict[str, Any]]) -> Dict[str, Any]:
     order = [c for c in CATEGORIES if c in groups] + sorted(c for c in groups if c not in CATEGORIES)
     for cat in order:
         rs = groups[cat]
+        sc = [r for r in rs if "correct" in r]
+        ev = [r for r in rs if r.get("evidence_n")]
+        gc = [r for r in rs if "gold_in_context" in r]
         by_cat[cat] = {
             "n": len(rs),
-            "accuracy": round(_mean([1.0 if r.get("correct") else 0.0 for r in rs]), 4),
-            "f1": round(_mean([float(r.get("f1", 0.0)) for r in rs]), 4),
+            "accuracy": round(_mean([1.0 if r.get("correct") else 0.0 for r in sc]), 4) if sc else None,
+            "f1": round(_mean([float(r.get("f1", 0.0)) for r in sc]), 4) if sc else None,
+            "evidence_recall": round(_mean([float(r["evidence_recall"]) for r in ev]), 4) if ev else None,
+            "gold_in_context": round(_mean([1.0 if r["gold_in_context"] else 0.0 for r in gc]), 4) if gc else None,
         }
     expected_abs = [r for r in records if r.get("abstention_expected")]
     answerable = [r for r in records if not r.get("abstention_expected")]
@@ -81,12 +122,16 @@ def summarize(records: List[Dict[str, Any]]) -> Dict[str, Any]:
     q_lat = [float(r.get("retrieval_latency_ms", 0.0)) for r in records]
     return {
         "n": n,
-        "accuracy": round(_mean(correct), 4),
-        "accuracy_ci95": [round(lo, 4), round(hi, 4)],
-        "f1": round(_mean([float(r.get("f1", 0.0)) for r in records]), 4),
+        "accuracy": round(_mean(correct), 4) if scored else None,
+        "accuracy_ci95": [round(lo, 4), round(hi, 4)] if scored else None,
+        "f1": round(_mean([float(r.get("f1", 0.0)) for r in scored]), 4) if scored else None,
+        "evidence_recall": round(_mean([float(r["evidence_recall"]) for r in with_ev]), 4) if with_ev else None,
+        "evidence_all_rate": round(_mean([1.0 if r.get("evidence_all") else 0.0 for r in with_ev]), 4) if with_ev else None,
+        "n_with_evidence": len(with_ev),
+        "evidence_recall_ci95": [round(x, 4) for x in bootstrap_ci([float(r["evidence_recall"]) for r in with_ev])] if with_ev else None,
         "by_category": by_cat,
-        "abstention_accuracy": round(_mean([1.0 if r.get("correct") else 0.0 for r in expected_abs]), 4)
-        if expected_abs else None,
+        "abstention_accuracy": round(_mean([1.0 if r.get("correct") else 0.0 for r in expected_abs if "correct" in r]), 4)
+        if any("correct" in r for r in expected_abs) else None,
         "n_abstention_questions": len(expected_abs),
         "false_abstention_rate": round(_mean([1.0 if r.get("false_abstention") else 0.0 for r in answerable]), 4)
         if answerable else None,
@@ -103,24 +148,35 @@ def summarize(records: List[Dict[str, Any]]) -> Dict[str, Any]:
     }
 
 
-def paired_diff(a: List[Dict[str, Any]], b: List[Dict[str, Any]], *, n_boot: int = 2000,
-                seed: int = 0) -> Optional[Dict[str, Any]]:
-    """Paired accuracy difference ``a - b`` over the questions both answered."""
-    ka = {(r["conversation_id"], r["question_id"]): 1.0 if r.get("correct") else 0.0 for r in a}
-    kb = {(r["conversation_id"], r["question_id"]): 1.0 if r.get("correct") else 0.0 for r in b}
+def paired_diff(a: List[Dict[str, Any]], b: List[Dict[str, Any]], *, metric: str = "correct",
+                n_boot: int = 2000, seed: int = 0) -> Optional[Dict[str, Any]]:
+    """Paired difference ``a - b`` of ``metric`` over the questions both systems have.
+
+    ``metric`` may be boolean (``correct``, ``gold_in_context``) or a float in [0, 1]
+    (``evidence_recall``). Questions lacking the metric on either side are skipped.
+    """
+    def vals(rs: List[Dict[str, Any]]) -> Dict[Tuple[str, str], float]:
+        return {(r["conversation_id"], r["question_id"]): float(r[metric]) for r in rs
+                if r.get(metric) is not None}
+
+    ka, kb = vals(a), vals(b)
     keys = sorted(set(ka) & set(kb))
     if not keys:
         return None
     diffs = [ka[k] - kb[k] for k in keys]
     lo, hi = bootstrap_ci(diffs, n_boot=n_boot, seed=seed)
     return {
+        "metric": metric,
         "n": len(keys),
         "diff": round(_mean(diffs), 4),
         "ci95": [round(lo, 4), round(hi, 4)],
         "significant": bool(lo > 0 or hi < 0),
-        "a_only_correct": int(sum(1 for d in diffs if d > 0)),
-        "b_only_correct": int(sum(1 for d in diffs if d < 0)),
+        "a_better": int(sum(1 for d in diffs if d > 0)),
+        "b_better": int(sum(1 for d in diffs if d < 0)),
     }
+
+
+PAIRED_METRICS = ("evidence_recall", "gold_in_context", "correct")
 
 
 def build_report(records_by_system: Dict[str, List[Dict[str, Any]]], meta: Dict[str, Any]) -> Dict[str, Any]:
@@ -129,9 +185,10 @@ def build_report(records_by_system: Dict[str, List[Dict[str, Any]]], meta: Dict[
     paired: Dict[str, Any] = {}
     for i, x in enumerate(names):
         for y in names[i + 1:]:
-            pd = paired_diff(records_by_system[x], records_by_system[y])
-            if pd is not None:
-                paired[f"{x} - {y}"] = pd
+            for metric in PAIRED_METRICS:
+                pd = paired_diff(records_by_system[x], records_by_system[y], metric=metric)
+                if pd is not None:
+                    paired[f"{metric}: {x} - {y}"] = pd
     return {"meta": meta, "systems": systems, "paired": paired}
 
 
@@ -151,13 +208,17 @@ def render_markdown(report: Dict[str, Any]) -> str:
         f"- context budget: {meta.get('budget')} tokens  reader: `{meta.get('reader')}`  judge: `{meta.get('judge')}`",
         f"- H-CRAB embedding backend: `{meta.get('backend', 'n/a')}`",
         "", "## Overall", "",
-        "| system | n | accuracy (95% CI) | F1 | gold-in-context | abstain acc | false abstain | avg ctx tok | p50 / p95 query ms |",
-        "|---|---|---|---|---|---|---|---|---|",
+        "| system | n | accuracy (95% CI) | F1 | evidence recall (95% CI) | gold-in-context | abstain acc | false abstain | avg ctx tok | p50 / p95 query ms |",
+        "|---|---|---|---|---|---|---|---|---|---|",
     ]
     for name, s in systems.items():
-        lo, hi = s["accuracy_ci95"]
+        acc_ci = s["accuracy_ci95"]
+        acc = "n/a" if acc_ci is None else f"{_pct(s['accuracy'])} ({_pct(acc_ci[0])}-{_pct(acc_ci[1])})"
+        ev_ci = s.get("evidence_recall_ci95")
+        ev = "n/a" if not ev_ci else f"{_pct(s['evidence_recall'])} ({_pct(ev_ci[0])}-{_pct(ev_ci[1])})"
+        f1 = "n/a" if s["f1"] is None else f"{s['f1']:.3f}"
         out.append(
-            f"| {name} | {s['n']} | {_pct(s['accuracy'])} ({_pct(lo)}-{_pct(hi)}) | {s['f1']:.3f} | "
+            f"| {name} | {s['n']} | {acc} | {f1} | {ev} | "
             f"{_pct(s.get('gold_in_context_rate'))} | {_pct(s['abstention_accuracy'])} | {_pct(s['false_abstention_rate'])} | "
             f"{s['avg_context_tokens']:.0f} | {s['query_latency_ms_p50']:.1f} / {s['query_latency_ms_p95']:.1f} |")
     cats: List[str] = []
@@ -165,20 +226,24 @@ def render_markdown(report: Dict[str, Any]) -> str:
         for c in s["by_category"]:
             if c not in cats:
                 cats.append(c)
-    out += ["", "## Accuracy by category", "", "| category | " + " | ".join(systems) + " |",
-            "|---|" + "---|" * len(systems)]
-    for c in cats:
-        cells = []
-        for s in systems.values():
-            cc = s["by_category"].get(c)
-            cells.append(f"{_pct(cc['accuracy'])} (n={cc['n']})" if cc else "-")
-        out.append(f"| {c} | " + " | ".join(cells) + " |")
+    for title, key in (("Evidence recall by category", "evidence_recall"), ("Accuracy by category", "accuracy")):
+        if not any(c.get(key) is not None for s_ in systems.values() for c in s_["by_category"].values()):
+            continue
+        out += ["", f"## {title}", "", "| category | " + " | ".join(systems) + " |", "|---|" + "---|" * len(systems)]
+        for c in cats:
+            cells = []
+            for s_ in systems.values():
+                cc = s_["by_category"].get(c)
+                cells.append(f"{_pct(cc.get(key))} (n={cc['n']})" if cc and cc.get(key) is not None else "-")
+            out.append(f"| {c} | " + " | ".join(cells) + " |")
     if report.get("paired"):
-        out += ["", "## Paired accuracy difference (same questions)", "",
-                "| comparison | n | diff | 95% CI | significant | A-only / B-only correct |", "|---|---|---|---|---|---|"]
+        out += ["", "## Paired difference (same questions, A - B)", "",
+                "| metric | A vs B | n | diff | 95% CI | significant | A better / B better |", "|---|---|---|---|---|---|---|"]
         for k, p in report["paired"].items():
-            out.append(f"| {k} | {p['n']} | {100*p['diff']:+.1f} pp | {100*p['ci95'][0]:+.1f} to {100*p['ci95'][1]:+.1f} | "
-                       f"{'yes' if p['significant'] else 'no'} | {p['a_only_correct']} / {p['b_only_correct']} |")
+            metric, pair = k.split(": ", 1)
+            out.append(f"| {metric} | {pair} | {p['n']} | {100*p['diff']:+.1f} pp | "
+                       f"{100*p['ci95'][0]:+.1f} to {100*p['ci95'][1]:+.1f} | "
+                       f"{'**yes**' if p['significant'] else 'no'} | {p['a_better']} / {p['b_better']} |")
     out += ["", "## Tokens", "", "| system | reader tokens | judge tokens | engine LLM tokens (query) |", "|---|---|---|---|"]
     for name, s in systems.items():
         out.append(f"| {name} | {s['reader_tokens_total']} | {s['judge_tokens_total']} | {s['engine_llm_tokens_query']} |")
@@ -186,4 +251,4 @@ def render_markdown(report: Dict[str, Any]) -> str:
     return "\n".join(out)
 
 
-__all__ = ["bootstrap_ci", "answer_recall", "summarize", "paired_diff", "build_report", "render_markdown"]
+__all__ = ["bootstrap_ci", "evidence_texts", "evidence_hits", "answer_recall", "summarize", "paired_diff", "build_report", "render_markdown"]

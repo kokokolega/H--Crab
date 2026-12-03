@@ -97,6 +97,60 @@ class Preflight(unittest.TestCase):
         _preflight(ExtractiveReader(), Judge(prefer_llm=False))  # must not raise
 
 
+class EvidenceMetrics(unittest.TestCase):
+    def _conv_q(self):
+        from benchmarks.datasets.schema import Question
+
+        c = _conv()
+        q = Question(question_id="q1", question="Where is grandma from?", answer="Sweden",
+                     category="single-hop", evidence=["D1:1", "D1:2"])
+        return c, q
+
+    def test_evidence_texts_resolve_dia_ids(self):
+        from benchmarks.metrics import evidence_texts
+
+        c, q = self._conv_q()
+        self.assertEqual(len(evidence_texts(c, q)), 2)
+
+    def test_evidence_hits_verbatim_and_truncated_prefix(self):
+        from benchmarks.metrics import evidence_hits
+
+        c, q = self._conv_q()
+        texts = ["My grandma is from Sweden and bakes bread.", "x " * 100 + "tail"]
+        mem = '- turn: "My grandma is from Sweden and bakes bread."\n- turn: "' + "x " * 50 + '..."'
+        self.assertEqual(evidence_hits(texts, mem), (2, 2))
+        self.assertEqual(evidence_hits(texts, "nothing relevant"), (0, 2))
+
+    def test_retrieval_only_summary_has_no_accuracy(self):
+        recs = [{"category": "single-hop", "evidence_n": 2, "evidence_recall": 0.5, "evidence_all": False},
+                {"category": "single-hop", "evidence_n": 1, "evidence_recall": 1.0, "evidence_all": True}]
+        s = summarize(recs)
+        self.assertIsNone(s["accuracy"])
+        self.assertAlmostEqual(s["evidence_recall"], 0.75)
+        self.assertAlmostEqual(s["evidence_all_rate"], 0.5)
+
+    def test_paired_diff_on_evidence_recall(self):
+        a = [{"conversation_id": "c", "question_id": str(i), "evidence_recall": 1.0} for i in range(30)]
+        b = [{"conversation_id": "c", "question_id": str(i), "evidence_recall": 0.5} for i in range(30)]
+        d = paired_diff(a, b, metric="evidence_recall")
+        self.assertAlmostEqual(d["diff"], 0.5)
+        self.assertTrue(d["significant"])
+        self.assertIsNone(paired_diff(a, [{"conversation_id": "c", "question_id": "0"}], metric="gold_in_context"))
+
+    def test_cli_retrieval_only_needs_no_key(self):
+        from benchmarks.run_benchmark import main
+
+        with tempfile.TemporaryDirectory() as d:
+            rc = main(["--dataset", "locomo", "--max-convs", "1", "--limit", "10", "--systems", "bm25,recency",
+                       "--retrieval-only", "--out", d])
+            self.assertEqual(rc, 0)
+            md = (Path(d) / "report.md").read_text()
+            self.assertIn("evidence recall", md)
+            self.assertIn("retrieval-only", md)
+            rec = json.loads((Path(d) / "records.jsonl").read_text().splitlines()[0])
+            self.assertNotIn("correct", rec)
+
+
 class _Provider:
     """Scripted local HTTP provider: pop one (status, body) per POST."""
 
@@ -170,6 +224,49 @@ class Retry(unittest.TestCase):
             self.assertIn("HTTP 503", str(cm.exception))
             self.assertEqual(srv.hits, 3)
         finally:
+            srv.close()
+
+    def test_hard_quota_429_fails_fast(self):
+        srv = _Provider([(429, {"error": {"message": "You exceeded your current quota, please check your plan and billing details."}})] * 3)
+        try:
+            with self.assertRaises(RuntimeError) as cm:
+                self._post(srv)
+            self.assertIn("quota", str(cm.exception))
+            self.assertEqual(srv.hits, 1)  # no 63s of futile retries per question
+        finally:
+            srv.close()
+
+    def test_429_with_provider_delay_waits_that_long(self):
+        srv = _Provider([(429, {"error": {"message": "quota", "details": [{"retryDelay": "3s"}]}}), self.OK])
+        try:
+            out, slept = self._post(srv)
+            self.assertEqual(srv.hits, 2)
+            self.assertTrue(slept and 3.0 <= slept[0] < 4.0, slept)
+            self.assertIn("choices", out)
+        finally:
+            srv.close()
+
+    def test_429_asking_for_a_very_long_wait_is_not_retried(self):
+        srv = _Provider([(429, {"error": {"message": "Please retry in 3600s"}})])
+        try:
+            with self.assertRaises(RuntimeError):
+                self._post(srv)
+            self.assertEqual(srv.hits, 1)
+        finally:
+            srv.close()
+
+    def test_rate_limit_spaces_calls(self):
+        from benchmarks.http import post_json, set_rate_limit
+
+        srv = _Provider([self.OK, self.OK])
+        slept = []
+        try:
+            set_rate_limit(60)  # one call per second
+            for _ in range(2):
+                post_json(srv.url + "/x", {}, {"Content-Type": "application/json"}, timeout=5, sleep=slept.append)
+            self.assertTrue(any(0.0 < w <= 1.0 for w in slept), slept)
+        finally:
+            set_rate_limit(0)
             srv.close()
 
     def test_judge_raises_instead_of_scoring_wrong_on_provider_failure(self):

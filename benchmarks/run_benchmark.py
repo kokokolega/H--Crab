@@ -32,8 +32,10 @@ if str(ROOT) not in sys.path:
 from benchmarks.adapters import REGISTRY, build_adapter  # noqa: E402
 from benchmarks.adapters.base import percentile  # noqa: E402
 from benchmarks.datasets import load_dataset  # noqa: E402
+from benchmarks.http import set_rate_limit  # noqa: E402
 from benchmarks.judge import Judge  # noqa: E402
-from benchmarks.metrics import answer_recall, build_report, render_markdown  # noqa: E402
+from benchmarks.metrics import (answer_recall, build_report, evidence_hits, evidence_texts,  # noqa: E402
+                                render_markdown)  # noqa: E402
 from benchmarks.readers import ABSTAIN_TEXT, ExtractiveReader, LlmReader, build_reader  # noqa: E402
 
 
@@ -146,7 +148,14 @@ def _score_report(records: List[Dict[str, Any]], meta: Dict[str, Any], out: Path
 def run(args: argparse.Namespace) -> int:
     out = Path(args.out) if args.out else ROOT / "benchmarks" / "results" / f"{args.dataset}-{int(time.time())}"
     out.mkdir(parents=True, exist_ok=True)
+    args.out = str(out)
     rec_path = out / "records.jsonl"
+    set_rate_limit(args.rpm)
+    if args.episode_ratio is not None:
+        # H-CRAB ablation: share of the budget reserved for query-relevant raw turns.
+        from neural_hcrab.config.settings import get_settings
+
+        get_settings().context_episode_ratio = float(args.episode_ratio)
 
     if args.rescore:
         records = [json.loads(ln) for ln in rec_path.read_text(encoding="utf-8").splitlines() if ln.strip()]
@@ -162,27 +171,35 @@ def run(args: argparse.Namespace) -> int:
         convs = load_dataset(args.dataset, limit=args.limit, full=args.full, seed=args.seed,
                              allow_download=not args.no_download)
     n_q = sum(len(c.questions) for c in convs)
-    reader = _make_reader(args.reader)
-    judge = _make_judge(args.judge)
-    if not args.skip_preflight:
-        _preflight(reader, judge)
+    if args.retrieval_only:
+        reader = judge = None  # no LLM, no verdicts: pure retrieval metrics
+    else:
+        reader = _make_reader(args.reader)
+        judge = _make_judge(args.judge)
+        if not args.skip_preflight:
+            _preflight(reader, judge)
     systems = [s.strip() for s in args.systems.split(",") if s.strip()]
     for s in systems:
         if s not in REGISTRY:
             raise SystemExit(f"unknown system {s!r}; choose from {sorted(REGISTRY)}")
 
     warnings: List[str] = []
+    if args.retrieval_only:
+        warnings.append("retrieval-only: no reader/judge. Evidence recall and gold-in-context measure whether the answer's "
+                        "source text reached the context; they are NOT QA accuracy.")
     if isinstance(reader, ExtractiveReader):
         warnings.append("extractive STUB reader: scores are a lower bound on retrieval quality, not reader quality.")
-    if not judge.uses_llm:
+    if judge is not None and not judge.uses_llm:
         warnings.append("deterministic judge (F1 >= 0.5): no semantic equivalence, paraphrases count as wrong.")
     if args.dataset == "longmemeval_oracle":
         warnings.append("longmemeval_oracle contains only evidence sessions (no haystack): it does not test retrieval. Use longmemeval_s.")
 
     meta: Dict[str, Any] = {
         "dataset": args.dataset, "n_questions": n_q, "n_conversations": len(convs), "seed": args.seed,
-        "budget": args.budget, "reader": reader.name, "judge": judge.name, "systems": systems,
+        "budget": args.budget, "reader": reader.name if reader else "none (retrieval-only)",
+        "judge": judge.name if judge else "none (retrieval-only)", "systems": systems,
         "warnings": warnings, "ingest": {}, "errors": 0,
+        "episode_ratio": args.episode_ratio if args.episode_ratio is not None else "default",
     }
 
     records: List[Dict[str, Any]] = []
@@ -214,22 +231,32 @@ def run(args: argparse.Namespace) -> int:
                     }
                     try:
                         qr = adapter.query(q.question)
-                        out_r = reader.answer(q.question, qr.memory)
-                        g = judge.grade(q, out_r.text, abstained=out_r.abstained)
                         rec.update({
-                            "prediction": out_r.text, "correct": bool(g.correct), "f1": round(g.f1, 4),
-                            "method": g.method, "abstained": bool(out_r.abstained),
-                            "abstention_expected": bool(g.abstention_expected),
-                            "false_abstention": bool(g.false_abstention),
+                            "abstention_expected": bool(q.is_abstention or not q.answerable),
                             "context_tokens": qr.context_tokens, "memory_tokens": qr.memory_tokens,
                             "retrieval_latency_ms": round(qr.latency_ms, 3),
                             "engine_llm_tokens": qr.external_llm_tokens,
-                            "reader_tokens": out_r.external_tokens, "judge_tokens": g.judge_tokens,
-                            "note": g.note,
                         })
                         if q.answerable:
                             hit, trec = answer_recall(q.answer, qr.memory)
                             rec["gold_in_context"], rec["gold_token_recall"] = hit, round(trec, 4)
+                        ev = evidence_texts(conv, q)
+                        if ev:
+                            hits, total = evidence_hits(ev, qr.memory)
+                            if total:
+                                rec["evidence_n"], rec["evidence_recall"] = total, round(hits / total, 4)
+                                rec["evidence_all"] = hits == total
+                        if reader is not None:
+                            out_r = reader.answer(q.question, qr.memory)
+                            g = judge.grade(q, out_r.text, abstained=out_r.abstained)
+                            rec.update({
+                                "prediction": out_r.text, "correct": bool(g.correct), "f1": round(g.f1, 4),
+                                "method": g.method, "abstained": bool(out_r.abstained),
+                                "abstention_expected": bool(g.abstention_expected),
+                                "false_abstention": bool(g.false_abstention),
+                                "reader_tokens": out_r.external_tokens, "judge_tokens": g.judge_tokens,
+                                "note": g.note,
+                            })
                         if args.keep_memory:
                             rec["memory"] = qr.memory
                         any_ok, consec_err = True, 0
@@ -239,20 +266,30 @@ def run(args: argparse.Namespace) -> int:
                         if meta["errors"] == 1:
                             print(f"  [error] first failure ({system}): {str(err)[:300]}\n  -> {_hint(str(err))}",
                                   file=sys.stderr, flush=True)
-                        rec.update({"prediction": ABSTAIN_TEXT, "correct": False, "f1": 0.0, "error": str(err)[:300],
-                                    "abstention_expected": bool(q.is_abstention), "abstained": True,
-                                    "false_abstention": False, "context_tokens": 0, "retrieval_latency_ms": 0.0})
+                        rec.update({"error": str(err)[:300], "abstention_expected": bool(q.is_abstention),
+                                    "context_tokens": 0, "retrieval_latency_ms": 0.0})
+                        if reader is not None:
+                            rec.update({"prediction": ABSTAIN_TEXT, "correct": False, "f1": 0.0,
+                                        "abstained": True, "false_abstention": False})
                     records.append(rec)
                     fh.write(json.dumps(rec, ensure_ascii=False) + "\n")
                     fh.flush()
-                    if not any_ok and consec_err >= 5:
-                        _score_report(records, {**meta, "warnings": warnings + ["aborted: first 5 questions all failed"]}, out)
-                        raise SystemExit(f"aborted: the first {consec_err} questions of {system} all failed (see [error] above)")
+                    if consec_err >= 5:
+                        # Circuit breaker: a healthy run never fails 5 questions in a row. Stop instead of
+                        # burning minutes of retries (e.g. an exhausted free-tier quota).
+                        _score_report(records, {**meta, "warnings": warnings + [f"aborted after {consec_err} consecutive failures"]}, out)
+                        raise SystemExit(f"aborted: {consec_err} consecutive failures in {system} "
+                                         f"(last: {rec.get('error', '')[:200]}). Partial records: {rec_path}")
                     done += 1
                     if done % 25 == 0:
-                        acc = sum(1 for r in records if r["system"] == system and r["correct"]) / max(1, done)
-                        print(f"  [{system}] {done} questions  running accuracy {100*acc:.1f}%  "
-                              f"({time.time() - t_start:.0f}s elapsed)", flush=True)
+                        mine = [x for x in records if x["system"] == system]
+                        if reader is not None:
+                            acc = sum(1 for x in mine if x.get("correct")) / max(1, len(mine))
+                            msg = f"running accuracy {100*acc:.1f}%"
+                        else:
+                            ev = [x["evidence_recall"] for x in mine if "evidence_recall" in x]
+                            msg = f"running evidence recall {100*sum(ev)/max(1, len(ev)):.1f}%"
+                        print(f"  [{system}] {done} questions  {msg}  ({time.time() - t_start:.0f}s elapsed)", flush=True)
                 print(f"[{system}] conversation {ci}/{len(convs)} done ({conv.conversation_id}, {conv.n_turns} turns)", flush=True)
             adapter.close()
             meta["ingest"][system] = {
@@ -285,15 +322,27 @@ def main(argv: Optional[List[str]] = None) -> int:
                     help="only the first N conversations (cheap smoke runs; ingest cost scales with this)")
     ap.add_argument("--seed", type=int, default=0)
     ap.add_argument("--budget", type=int, default=1500, help="context token budget given to every system")
+    ap.add_argument("--episode-ratio", type=float, default=None,
+                    help="H-CRAB ablation: budget share for query-relevant raw turns (default 0.6; 1.0 = turns only)")
+    ap.add_argument("--retrieval-only", action="store_true",
+                    help="no reader/judge/API key: measure only whether the evidence reached the context")
     ap.add_argument("--reader", choices=["auto", "extractive", "llm"], default="auto")
     ap.add_argument("--judge", choices=["auto", "deterministic", "llm"], default="auto")
     ap.add_argument("--transport", choices=["direct", "http"], default="direct", help="H-CRAB transport")
     ap.add_argument("--no-download", action="store_true")
+    ap.add_argument("--rpm", type=float, default=0.0,
+                    help="cap LLM calls per minute across reader+judge (free tiers: try 8-10); 0 = off")
     ap.add_argument("--skip-preflight", action="store_true", help="skip the tiny reader/judge connectivity check")
     ap.add_argument("--keep-memory", action="store_true", help="store each compiled MEMORY block in records.jsonl")
     ap.add_argument("--out", default="")
     ap.add_argument("--rescore", action="store_true", help="rebuild reports from --out/records.jsonl")
-    return run(ap.parse_args(argv))
+    args = ap.parse_args(argv)
+    try:
+        return run(args)
+    except KeyboardInterrupt:
+        print(f"\n[interrupted] records written so far: {args.out or 'benchmarks/results/...'}/records.jsonl\n"
+              f"  partial report: python -m benchmarks.run_benchmark --rescore --out {args.out}", file=sys.stderr)
+        return 130
 
 
 if __name__ == "__main__":
