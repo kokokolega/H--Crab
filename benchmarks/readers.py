@@ -127,11 +127,19 @@ class ExtractiveReader(MemoryReader):
         return out
 
     def answer(self, question: str, memory: str) -> ReaderOutput:
-        q = set(_tokens(question))
+        candidates = self._candidates(memory)
+        # Learn function-like tokens from the candidate pool itself: a token that
+        # recurs across most candidates carries no discriminative content, so a
+        # match on it alone is *casual lexical overlap*, not evidence. This mirrors
+        # the engine's language-agnostic document-frequency statistic (no word
+        # list) and lets the stub decline an unanswerable question instead of
+        # latching onto a shared "when"/"did"/"the".
+        function_like = self._function_like(candidates)
+        q = {t for t in _tokens(question) if t not in function_like}
         best_text, best_score = "", 0.0
-        for text, ctx in self._candidates(memory):
-            cand = set(_tokens(text)) | set(_tokens(ctx))
-            if not cand:
+        for text, ctx in candidates:
+            cand = {t for t in (_tokens(text) + _tokens(ctx)) if t not in function_like}
+            if not q or not cand:
                 continue
             overlap = len(q & cand)
             if not overlap:
@@ -147,6 +155,23 @@ class ExtractiveReader(MemoryReader):
         completion = estimate_token_count(best_text)
         return ReaderOutput(text=best_text, prompt_tokens=prompt_tokens,
                             completion_tokens=completion, abstained=False, reader=self.name)
+
+    @staticmethod
+    def _function_like(candidates: List[Tuple[str, str]]) -> set:
+        """Tokens that recur across most candidate spans (learned, no word list).
+
+        Inert until there are enough candidates for a document-frequency ratio to
+        mean anything (``n < 4``), so tiny fixtures behave exactly as before.
+        """
+        docs = [set(_tokens(t)) | set(_tokens(c)) for t, c in candidates]
+        n = len(docs)
+        if n < 4:
+            return set()
+        df: Dict[str, int] = {}
+        for d in docs:
+            for tok in d:
+                df[tok] = df.get(tok, 0) + 1
+        return {tok for tok, c in df.items() if c >= 3 and c >= 0.6 * n}
 
 
 # --------------------------------------------------------------------------- #

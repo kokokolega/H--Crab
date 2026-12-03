@@ -199,7 +199,8 @@ class NeuralHCrabSession:
             return self.engine.store.recent_request_traces(limit)
 
     # ------------------------------------------------------------------ #
-    def record_turn(self, user_message: str, assistant_reply: Optional[str] = None) -> Dict[str, Any]:
+    def record_turn(self, user_message: str, assistant_reply: Optional[str] = None,
+                    *, speaker: str = "user", valid_time: Optional[float] = None) -> Dict[str, Any]:
         """Persist a full turn.
 
         The user message is ingested with ``role="user"`` and therefore updates
@@ -207,15 +208,22 @@ class NeuralHCrabSession:
         ``role="assistant"``, which the engine treats as a strictly *read-only*
         episodic log -- it can never overwrite, supersede or contradict a
         user-stated fact.
+
+        ``speaker`` names the person who uttered the turn and ``valid_time`` is
+        the epoch-second *world* time the turn happened (e.g. the dataset session
+        date). Both are threaded into the engine so an imported/backfilled
+        conversation keeps its real speakers and event times rather than the
+        ingest wall-clock -- which is what lets temporal and multi-hop questions
+        resolve against the graph and the episodic lane.
         """
         with self._lock:
             user_result = self.engine.ingest_turn(
-                user_message or "", speaker="user", role="user"
+                user_message or "", speaker=speaker or "user", role="user", valid_time=valid_time
             )
             assistant_result = None
             if assistant_reply:
                 assistant_result = self.engine.ingest_turn(
-                    assistant_reply, speaker="assistant", role="assistant"
+                    assistant_reply, speaker="assistant", role="assistant", valid_time=valid_time
                 )
             self._check_invariants(context_tokens=0)
             user_trace_ledger = dict((user_result.trace or {}).get("token_ledger", {}) or {})

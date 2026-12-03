@@ -72,6 +72,19 @@ class HCrabAdapter(MemoryAdapter):
         self._pending_user = None
         if self.transport == "http":
             self._session_id = self._safe_id(conversation_id)
+            # Clear any pre-existing daemon session (its SQLite DB included) so a
+            # re-run of the same conversation starts from an empty memory instead
+            # of accumulating the previous run's turns.
+            try:
+                self._http("POST", "/reset", {"session_id": self._session_id}, timeout=30.0)
+            except urllib.error.HTTPError as err:
+                # A daemon predating the /reset endpoint (404) cannot be told to
+                # clear; fall back to its default session_id fresh-or-stale state.
+                if err.code != 404:
+                    raise
+            except (urllib.error.URLError, TimeoutError):
+                # Daemon unreachable at reset time: health checks will surface it.
+                pass
             return
         # direct: fresh temp dir + fresh engine session
         self._close_direct()

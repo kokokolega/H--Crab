@@ -104,6 +104,12 @@ class NeuralHCrabEngine:
             prior_zipf_threshold=self.settings.hygiene_df_prior_zipf_threshold,
             prior_always=self.settings.hygiene_df_prior_always,
         )
+        # The compiler borrows the gate's *learned* function-word statistic so it
+        # can recognise a relation-less predicate ("to", "your", "was so") and a
+        # junk entity surface ("The", "Did") exactly the way ingestion does. The
+        # compiler is constructed before the gate (it needs only the store /
+        # backend), so the link is made here.
+        self.compiler.gate = self.hygiene
         self.safety = SafetyTagger(enabled=self.settings.safety_pin_enabled,
                                    lexicon=self._load_safety_lexicon())
         self.verifier = ClaimVerifier(threshold=self.settings.verifier_support_threshold,

@@ -48,6 +48,24 @@ class IngestRequest(BaseModel):
     assistant_reply: Optional[str] = Field(
         None, description="Assistant reply (read-only episodic log)"
     )
+    speaker: Optional[str] = Field(
+        None, description="Speaker of the user turn (defaults to 'user')"
+    )
+    valid_time: Optional[float] = Field(
+        None,
+        description="Epoch-second *world* time the turn happened (e.g. a dataset "
+        "session date); defaults to the ingest wall-clock when omitted.",
+    )
+
+
+class ResetRequest(BaseModel):
+    session_id: str = Field(..., description="Session to clear and reinitialise")
+
+
+class ResetResponse(BaseModel):
+    session_id: str
+    reset: bool
+    removed: bool = Field(False, description="True when an existing session DB was deleted")
 
 
 class IngestResponse(BaseModel):
@@ -156,6 +174,32 @@ class SessionRegistry:
         with self._lock:
             return len(self._items)
 
+    def reset(self, session_id: str) -> bool:
+        """Close and evict a session, then delete its SQLite DB (WAL + SHM too).
+
+        Without this a benchmark re-run reuses ``data/sessions/<id>.db`` and
+        *accumulates* turns from the previous run, contaminating memory. Returns
+        ``True`` when an on-disk database actually existed and was removed.
+        """
+        with self._lock:
+            session = self._items.pop(session_id, None)
+            if session is not None:
+                try:
+                    session.close()
+                except Exception:  # pragma: no cover - defensive
+                    pass
+            removed = False
+            base = self.db_path(session_id)
+            for suffix in ("", "-wal", "-shm"):
+                p = base.with_name(base.name + suffix)
+                try:
+                    if p.exists():
+                        p.unlink()
+                        removed = True
+                except OSError:  # pragma: no cover - defensive
+                    pass
+        return removed
+
     def backend_name(self) -> str:
         """Backend label of the first live session (empty registry -> default)."""
         with self._lock:
@@ -208,7 +252,12 @@ def create_app(
     def ingest(req: IngestRequest) -> IngestResponse:
         session_id = registry.validate(req.session_id)
         session = registry.get(session_id)
-        turn = session.record_turn(req.user_message, req.assistant_reply)
+        turn = session.record_turn(
+            req.user_message,
+            req.assistant_reply,
+            speaker=req.speaker or "user",
+            valid_time=req.valid_time,
+        )
         return IngestResponse(
             session_id=session_id,
             user=turn["user"],
@@ -216,6 +265,12 @@ def create_app(
             token_ledger=turn["token_ledger"],
             ledger=turn.get("ledger", {}) or {},
         )
+
+    @app.post("/reset", response_model=ResetResponse)
+    def reset(req: ResetRequest) -> ResetResponse:
+        session_id = registry.validate(req.session_id)
+        removed = registry.reset(session_id)
+        return ResetResponse(session_id=session_id, reset=True, removed=removed)
 
     @app.post("/context", response_model=ContextResponse)
     def context(req: ContextRequest) -> ContextResponse:

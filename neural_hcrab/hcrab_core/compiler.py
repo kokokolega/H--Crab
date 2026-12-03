@@ -32,7 +32,6 @@ from .perception import (
     cosine,
     l2_normalize,
     mean_vec,
-    normalize_text,
     tokenize,
 )
 from .hypergraph import BitemporalHypergraph
@@ -76,17 +75,57 @@ def _fmt_time(ts: Optional[float]) -> str:
         return f"{float(ts):.0f}"
 
 
+def _event_day(p: Proposition) -> str:
+    """Natural-language date for a proposition's *world* time, or ``""``.
+
+    Only a **genuine** event date is surfaced. When no valid time is supplied the
+    engine defaults ``valid_from`` to the ingest clock (``tx_from``); rendering
+    that wall-clock stamp leaks internal metadata that is meaningless to a
+    question (the ``valid 2026-12-02 ...`` artifact). A real backfilled event
+    time differs from the belief clock and *is* worth surfacing so temporal
+    questions stay answerable.
+    """
+    if p.valid_from is None or p.valid_from == p.tx_from:
+        return ""
+    return _fmt_day(p.valid_from)
+
+
 class ContextCompiler:
     """Compile a bounded, provenance-tracked :class:`ContextPacket`."""
 
     def __init__(self, settings: Settings, store: BitemporalHypergraph,
-                 backend: EmbeddingBackend) -> None:
+                 backend: EmbeddingBackend, gate: Optional[Any] = None) -> None:
         self.settings = settings
         self.store = store
         self.backend = backend
+        # The admission gate (when supplied) lends its *learned* function-word
+        # statistic so the compiler can recognise a relation-less predicate
+        # (``to``, ``your``, ``was so``) exactly the way ingestion does.
+        self.gate = gate
         # BM25 index over episodes, rebuilt only when the episode log changes.
         self._ep_sig: Optional[tuple] = None
         self._ep_index: Dict[str, Any] = {}
+
+    # ---------------------------------------------------------------- #
+    def _is_functional(self, surface: str) -> bool:
+        """True when ``surface`` is made up *entirely* of learned function words.
+
+        A predicate like ``to`` / ``your`` / ``was so`` carries no relation: it is
+        extraction bleed, not a fact. Uses the same corpus-statistical (or
+        cold-start prior) test ingestion uses, so it stays language-agnostic. An
+        empty surface counts as functional.
+        """
+        surface = (surface or "").strip()
+        if not surface:
+            return True
+        if self.gate is not None:
+            try:
+                frac = self.gate.function_word_frac(
+                    surface, self.store.df_lookup, self.store.doc_count())
+                return frac >= self.gate.max_function_word_frac
+            except Exception:  # pragma: no cover - defensive
+                pass
+        return not self._content_tokens(surface)
 
     # ---------------------------------------------------------------- #
     # episodic relevance lane (query-aware raw-turn retrieval)
@@ -179,12 +218,29 @@ class ContextCompiler:
         empty_pids = {pid for pid, rec in self.store._predicates.items() if not rec["surface"]}
         if empty_pids:
             props = [p for p in props if p.predicate_id not in empty_pids]
+        # Questions / requests / hypotheses / meta turns are stored HYPOTHETICAL --
+        # they were never promoted to belief, so they are provenance, not evidence.
+        # Rendering one as a fact leaks a raw triple (e.g. ``IV (state=HYPOTHETICAL)``)
+        # into the MEMORY block; drop them from every zone.
+        props = [p for p in props if p.nli_state != "HYPOTHETICAL"]
+        # A predicate made *entirely* of learned function words ("to", "was so",
+        # "your") with no object is extraction bleed, not a relation -- it renders
+        # as ``- Melanie | to |`` and clutters the packet. (A bare copula such as
+        # ``is``/``in`` *with* an object is a valid relation and is kept: the gate
+        # deliberately admits it, so the filter requires the object to be absent.)
+        if self.gate is not None:
+            props = [
+                p for p in props
+                if not (not (p.object_id or p.object_literal) and self._is_functional(
+                    pred_surfaces.get(p.predicate_id, p.predicate_surface or "")))
+            ]
         # Hydrate all hyperedges once and pre-fetch every referenced proposition
         # embedding in a single batched query (avoids per-edge / per-prop N+1).
         edges = self.store.all_edges()
         edge_prop_emb = self.store.prop_embeddings([pid for e in edges for pid in e.prop_ids])
 
         q_entity_ids = self._match_query_entities(query, q_emb)
+        q_ent_set = set(q_entity_ids)
         provenance: List[str] = []
 
         # ---------------- reserved lane: query-relevant raw turns --------- #
@@ -217,6 +273,11 @@ class ContextCompiler:
         for eid in q_entity_ids:
             rec = self.store.get_entity(eid)
             if not rec:
+                continue
+            # A "current state" row must name a content-bearing entity. A surface
+            # made only of function words ("The", "Did") is a perception artifact,
+            # not identity, and wastes Zone A.
+            if self._is_functional(rec["surface"]):
                 continue
             card = f"- Entity: {rec['surface']} (type={rec['entity_type']}, mentions={rec['mentions']})"
             a_items.append(_Item(f"ent:{eid}", "A", card, estimate_token_count(card),
@@ -267,11 +328,34 @@ class ContextCompiler:
             quality = 0.35 * float(p.confidence) + 0.25 * (1.0 if p.nli_state in ("ACTIVE", "CONFIRMED") else 0.4)
             b_items.append(_Item(key, "B", line, estimate_token_count(line), p.embedding or [], quality,
                                  "prop", {"prop_id": p.prop_id, "subject_id": p.subject_id}))
+        seen_edge_labels: set = set()
         for e in edges:
             key = f"edge:{e.edge_id}"
             if key in seen_keys:
                 continue
-            label = e.label or " ".join(surfaces.get(m, m) for m in e.member_ids)
+            label = (e.label or "").strip() or " ".join(surfaces.get(m, m) for m in e.member_ids)
+            # An edge whose label is pure function words (``- (relation) is``,
+            # ``- (relation) to``) states no relation at all -- it is extraction
+            # bleed that would otherwise flood the evidence zone and crowd out
+            # real facts. Drop it (the same learned statistic ingestion uses).
+            if self._is_functional(label):
+                continue
+            linked = bool(q_ent_set.intersection(e.member_ids))
+            # A relation edge renders only its predicate surface, so it is worth
+            # a line only when it is tied to what the query is about. Otherwise
+            # the evidence lane fills with background chatter ("- (relation)
+            # great", "- (relation) years") that crowds out real evidence -- the
+            # design's "prioritize entity-matched hyperedges over unrelated
+            # background events". Unlinked background relations are dropped; the
+            # raw turns that carry them survive in the episodic lane.
+            if e.kind == "relation" and not linked:
+                continue
+            # Deduplicate identical edges (``- (relation) lives in`` repeated once
+            # per mention) so the bounded budget is spent on distinct evidence.
+            dedup = (e.kind, label)
+            if dedup in seen_edge_labels:
+                continue
+            seen_edge_labels.add(dedup)
             line = f"- ({e.kind}) {label}"
             emb = self._edge_embedding(e, edge_prop_emb)
             b_items.append(_Item(key, "B", line, estimate_token_count(line), emb, 0.3, "edge",
@@ -290,11 +374,22 @@ class ContextCompiler:
             line = f"- constraint: predicate '{pred_surface}' is {con['kind']}={con['value']}"
             zone_c.append(_Item(f"con:{con['constraint_id']}", "C", line, estimate_token_count(line),
                                 [], 0.8, "constraint", con))
-        for c in self.store.open_conflicts()[:6]:
-            o1, o2 = (c["o1"] or c["l1"]), (c["o2"] or c["l2"])
+        conflict_rows = self.store.open_conflicts()[:6]
+        # Object slots are opaque ``ent_<hash>`` handles; resolve them to their
+        # surfaces so a dispute reads as a fact ("Frankfurt vs Virginia") rather
+        # than leaking internal ids into the MEMORY block.
+        conflict_ids = {i for c in conflict_rows for i in (c["s1"], c["o1"], c["o2"]) if i}
+        conflict_surfaces = self._surfaces_for(sorted(conflict_ids)) if conflict_ids else {}
+        for c in conflict_rows:
+            # A dispute whose relation is itself function-word bleed ("Wow") is
+            # noise, not a genuine disagreement about a belief.
+            if self._is_functional(c["pr1"] or ""):
+                continue
+            o1 = conflict_surfaces.get(c["o1"]) or c["l1"] or ""
+            o2 = conflict_surfaces.get(c["o2"]) or c["l2"] or ""
             if not o1 and not o2:
                 continue  # "? vs ?" carries no information; never spend budget on it
-            subj = surfaces.get(c["s1"], c["s1"])
+            subj = conflict_surfaces.get(c["s1"]) or surfaces.get(c["s1"], c["s1"])
             line = (f"- dispute: {subj} | {c['pr1']} | {o1 or '?'} vs {o2 or '?'}")
             # Only disputes that touch the query: a stale, unrelated dispute is noise.
             if (c["s1"] not in q_entity_ids
@@ -427,7 +522,18 @@ class ContextCompiler:
         line = f"- {subj} | {pred} | {pol}{obj}".rstrip()
         if zone == "A":
             return f"{line}  (state={p.nli_state}, conf={p.confidence:.2f})"
-        return f"{line}  (valid {_fmt_time(p.valid_from)}..{_fmt_time(p.valid_to)}, state={p.nli_state})"
+        # ZONE B -- historical evidence lane. Surface the belief *state* so the
+        # reader can weigh the row, but never the raw internal valid-time stamp
+        # (a wall-clock ingest time is noise). A genuine event date is rendered in
+        # natural language; a superseded row additionally names the day it stopped
+        # holding so a knowledge-update is unambiguous.
+        suffix = f"state={p.nli_state}"
+        day = _event_day(p)
+        if day:
+            suffix = f"{day}; {suffix}"
+        if p.nli_state == "SUPERSEDED" and p.valid_to is not None and p.valid_to != p.tx_to:
+            suffix += f"; until {_fmt_day(p.valid_to)}"
+        return f"{line}  ({suffix})"
 
     def _render(self, a: List[str], b: List[str], c: List[str],
                 as_of_valid: Optional[float], as_of_tx: Optional[float]) -> str:
@@ -476,10 +582,20 @@ class ContextCompiler:
             w = tok.norm
             if not w:
                 continue
-            df = self.store.df_lookup(w)
-            if (n_docs >= s.hygiene_min_docs and df >= 3
-                    and (df / float(max(1, n_docs))) >= s.hygiene_function_word_df_ratio):
-                continue
+            # One learned statistic for the whole engine: when the gate is
+            # available its function-word test (local df, reinforced by the
+            # cold-start prior) decides whether a token carries content. Sharing
+            # it means a query function word ("when", "the") can never be treated
+            # as a content token and drag a junk entity into the packet -- the
+            # same rule ingestion used to reject it.
+            if self.gate is not None:
+                if self.gate.function_word(w, self.store.df_lookup, n_docs):
+                    continue
+            else:
+                df = self.store.df_lookup(w)
+                if (n_docs >= s.hygiene_min_docs and df >= 3
+                        and (df / float(max(1, n_docs))) >= s.hygiene_function_word_df_ratio):
+                    continue
             out.add(w)
         return out
 
@@ -531,7 +647,9 @@ class ContextCompiler:
 
     def _match_query_entities(self, query: str, q_emb: Sequence[float], top_k: int = 6) -> List[str]:
         s = self.settings
-        toks = {normalize_text(t.text) for t in tokenize(query) if t.kind in ("word", "char")}
+        # Match on *content* tokens only: a query function word ("did", "when")
+        # must never drag in the junk entity a cold-start turn minted for it.
+        toks = self._content_tokens(query)
         ids: List[str] = []
         if toks:
             q = "SELECT DISTINCT entity_id FROM entity_alias WHERE alias_norm IN (%s)" % ",".join(
